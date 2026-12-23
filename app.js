@@ -16,9 +16,6 @@ import {
   OBJLoader
 } from "three/addons/loaders/OBJLoader.js";
 
-import {
-  STLExporter
-} from "three/addons/exporters/STLExporter.js";
 
 
 /* -------------------------------------------------------------------------- */
@@ -247,7 +244,26 @@ const ui = {
     $("simulationTimelineSlider"),
 
   timelineTime:
-    $("timelineTime")
+    $("timelineTime"),
+
+  importUnits: $("importUnits"),
+  cropButton: $("cropButton"),
+  clearCropButton: $("clearCropButton"),
+  terrainInfo: $("terrainInfo"),
+
+  colorScaleMax: $("colorScaleMax"),
+  colorScaleUnit: $("colorScaleUnit"),
+  colorLegend: $("colorLegend"),
+  colorLegendTitle: $("colorLegendTitle"),
+  colorLegendBar: $("colorLegendBar"),
+  colorLegendMid: $("colorLegendMid"),
+  colorLegendMax: $("colorLegendMax"),
+
+  sedimentReleased: $("sedimentReleased"),
+  sedimentEroded: $("sedimentEroded"),
+  sedimentDeposited: $("sedimentDeposited"),
+  sedimentOutflow: $("sedimentOutflow"),
+  sedimentMoving: $("sedimentMoving")
 };
 
 
@@ -256,7 +272,7 @@ const ui = {
 /* -------------------------------------------------------------------------- */
 
 const params = {
-  particleTerrainFriction: 0.82,
+  particleTerrainFriction: 0.15,
   particleParticleFriction: 0.75,
   particleCohesion: 0.01,
 
@@ -276,6 +292,7 @@ const params = {
   depositionSpeed: 0.28,
 
   terrainResolution: 160,
+  importUnits: "m",
   modelScale: 1,
   verticalExaggeration: 1,
   depthScale: 1,
@@ -329,8 +346,32 @@ const EROSION_SPEED_SCALE = 2.0;
 const SETTLE_SPEED = 0.12;
 const SETTLE_TIME = 0.65;
 
+// A particle counts as settled once it stays within this fraction of its
+// radius and below this speed.
+const SETTLE_DISTANCE = 0.25;
+const SETTLE_MAX_SPEED = 0.5;
+
+const PARTICLE_ACTIVE = 0;
+const PARTICLE_DEPOSITED = 1;
+const PARTICLE_OUTFLOW = 2;
+
 const SIM_CACHE_INTERVAL = 0.15;
 const SIM_CACHE_MAX_FRAMES = 300;
+
+const MIN_TERRAIN_RESOLUTION = 64;
+const MAX_TERRAIN_RESOLUTION = 600;
+const IMPORT_TERRAIN_RESOLUTION = 400;
+
+const IMPORT_UNIT_SCALE = {
+  m: 1,
+  cm: 0.01,
+  mm: 0.001,
+  km: 1000
+};
+
+// 5 m height grid of the same terrain as example/kandersteg.stl.
+const EXAMPLE_GRID_URL =
+  "./example/kandersteg-grid.json";
 
 const EXAMPLE_TERRAIN_URL =
   "./example/kandersteg.stl";
@@ -341,11 +382,8 @@ const EXAMPLE_TERRAIN_URL =
 /* -------------------------------------------------------------------------- */
 
 const COLOR_STOPS = [
-  "#0b0405",
-  "#151434",
-  "#242051",
-  "#30386b",
-  "#315778",
+  "#4b5aa8",
+  "#3f6fa8",
   "#32777f",
   "#3d9785",
   "#70b38a",
@@ -353,6 +391,14 @@ const COLOR_STOPS = [
   "#dddca0",
   "#f7f4c6"
 ];
+
+// Upper end of the colour scale per mode. It stays fixed during a run, so
+// colours can be compared over time and between runs.
+const COLOR_SCALES = {
+  velocity: { label: "VELOCITY", unit: "m/s", max: 30 },
+  distance: { label: "DISTANCE TRAVELED", unit: "m", max: 500 },
+  thickness: { label: "FLOW THICKNESS", unit: "m", max: 5 }
+};
 
 const COLOR_MAP =
   COLOR_STOPS.map(
@@ -401,7 +447,8 @@ renderer.setPixelRatio(
 renderer.outputColorSpace =
   THREE.SRGBColorSpace;
 
-renderer.shadowMap.enabled = true;
+// No object casts a shadow, so the shadow pass is switched off.
+renderer.shadowMap.enabled = false;
 
 renderer.shadowMap.type =
   THREE.PCFSoftShadowMap;
@@ -488,7 +535,16 @@ scene.add(sourceGroup);
 let terrainMesh = null;
 let originalTerrainMesh = null;
 let terrainState = null;
-let importedRawPoints = null;
+let terrainSeed = 0;
+
+/*
+  Imported terrain:
+  positions  Float32Array, x/y/z in the coordinates of the file
+  index      triangle indices, or null for consecutive triangles
+  isCloud    true when the file holds points without faces
+  crop       { minX, maxX, minZ, maxZ } in rotated model coordinates
+*/
+let terrainModel = null;
 
 let sourceOutline = null;
 let sourceVolumeWire = null;
@@ -510,6 +566,14 @@ let cacheCursor = -1;
 let cacheAccumulator = 0;
 let cachePlaybackAccumulator = 0;
 let playbackMode = "live";
+let historyInterval = SIM_CACHE_INTERVAL;
+
+const sediment = {
+  released: 0,
+  eroded: 0,
+  deposited: 0,
+  outflow: 0
+};
 
 const source = {
   center: new THREE.Vector2(-50, 0),
@@ -519,6 +583,10 @@ const source = {
 let sourceDraftPoints = [];
 let sourceDraftOutline = null;
 let sourceDrawing = false;
+
+let cropDrawing = false;
+let cropStart = null;
+let cropOutline = null;
 
 const raycaster =
   new THREE.Raycaster();
@@ -536,7 +604,11 @@ const scratchNormal =
 
 function updateSourceDrawingHint() {
   ui.sourceDrawingHint.hidden =
-    !sourceDrawing;
+    !sourceDrawing && !cropDrawing;
+
+  ui.sourceDrawingHint.textContent = cropDrawing
+    ? "CLICK TWO OPPOSITE CORNERS · ESC TO CANCEL"
+    : "CLICK TO ADD · DOUBLE-CLICK TO FINISH · ESC TO CANCEL";
 }
 
 
@@ -647,7 +719,18 @@ function bindRangeAndNumber(
 
   number.addEventListener(
     "input",
-    () => update(number.value)
+    () => {
+      // Do not clamp while the user is still typing.
+      const value = Number(number.value);
+
+      if (
+        number.value !== "" &&
+        value >= Number(range.min) &&
+        value <= Number(range.max)
+      ) {
+        update(number.value);
+      }
+    }
   );
 
   range.addEventListener(
@@ -657,7 +740,14 @@ function bindRangeAndNumber(
 
   number.addEventListener(
     "change",
-    () => onCommit(params[parameter])
+    () => {
+      update(
+        number.value === ""
+          ? params[parameter]
+          : number.value
+      );
+      onCommit(params[parameter]);
+    }
   );
 }
 
@@ -822,6 +912,11 @@ function syncInterface() {
   ui.colorMode.value =
     params.colorMode;
 
+  ui.importUnits.value =
+    params.importUnits;
+
+  updateColorLegend();
+
   updateDirectionVisibility();
   updateOverlayVisibility();
   updateOriginalTerrainVisibility();
@@ -842,7 +937,8 @@ function hash2(x, z) {
     Math.sin(
       x * 127.1 +
       z * 311.7 +
-      17.31
+      17.31 +
+      terrainSeed
     ) *
     43758.5453
   );
@@ -1006,11 +1102,11 @@ function terrainHeightFunction(
   const ridgeLine =
     0.035 *
       Math.sin(
-        warpedX * 18
+        warpedX * 18 + terrainSeed
       ) +
     0.018 *
       Math.sin(
-        warpedX * 43
+        warpedX * 43 + terrainSeed * 2
       );
 
   const ridgeDistance =
@@ -1408,7 +1504,11 @@ function buildTerrainGeometry(
     }
   }
 
-  const indices = [];
+  const indices = new Uint32Array(
+    (resolution - 1) * (resolution - 1) * 6
+  );
+
+  let cursor = 0;
 
   for (
     let z = 0;
@@ -1432,10 +1532,12 @@ function buildTerrainGeometry(
       const d =
         c + 1;
 
-      indices.push(
-        a, c, b,
-        b, c, d
-      );
+      indices[cursor++] = a;
+      indices[cursor++] = c;
+      indices[cursor++] = b;
+      indices[cursor++] = b;
+      indices[cursor++] = c;
+      indices[cursor++] = d;
     }
   }
 
@@ -1450,8 +1552,17 @@ function buildTerrainGeometry(
     )
   );
 
-  geometry.setIndex(indices);
-  geometry.computeVertexNormals();
+  geometry.setAttribute(
+    "normal",
+    new THREE.BufferAttribute(
+      new Float32Array(positions.length),
+      3
+    )
+  );
+
+  geometry.setIndex(
+    new THREE.BufferAttribute(indices, 1)
+  );
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
 
@@ -1459,119 +1570,39 @@ function buildTerrainGeometry(
 }
 
 
-function buildNormalField(
-  heights,
-  resolution,
-  sizeX,
-  sizeZ
-) {
-  const normalX =
-    new Float32Array(
-      heights.length
-    );
+function updateNodeNormal(x, z) {
+  const { heights, normals, resolution, sizeX, sizeZ } = terrainState;
 
-  const normalY =
-    new Float32Array(
-      heights.length
-    );
+  const x0 = Math.max(x - 1, 0);
+  const x1 = Math.min(x + 1, resolution - 1);
+  const z0 = Math.max(z - 1, 0);
+  const z1 = Math.min(z + 1, resolution - 1);
 
-  const normalZ =
-    new Float32Array(
-      heights.length
-    );
+  const nx =
+    (heights[z * resolution + x0] - heights[z * resolution + x1]) /
+    (((x1 - x0) * sizeX) / (resolution - 1));
 
-  const dx =
-    sizeX /
-    (resolution - 1);
+  const nz =
+    (heights[z0 * resolution + x] - heights[z1 * resolution + x]) /
+    (((z1 - z0) * sizeZ) / (resolution - 1));
 
-  const dz =
-    sizeZ /
-    (resolution - 1);
+  const inverse = 1 / Math.sqrt(nx * nx + 1 + nz * nz);
+  const n = (z * resolution + x) * 3;
 
-  for (
-    let z = 0;
-    z < resolution;
-    z++
-  ) {
-    for (
-      let x = 0;
-      x < resolution;
-      x++
-    ) {
-      const x0 =
-        Math.max(
-          x - 1,
-          0
-        );
+  normals[n] = nx * inverse;
+  normals[n + 1] = inverse;
+  normals[n + 2] = nz * inverse;
+}
 
-      const x1 =
-        Math.min(
-          x + 1,
-          resolution - 1
-        );
 
-      const z0 =
-        Math.max(
-          z - 1,
-          0
-        );
+function updateAllNormals() {
+  const { resolution } = terrainState;
 
-      const z1 =
-        Math.min(
-          z + 1,
-          resolution - 1
-        );
-
-      const sx =
-        (
-          heights[z * resolution + x1] -
-          heights[z * resolution + x0]
-        ) /
-        Math.max(
-          (x1 - x0) * dx,
-          0.000001
-        );
-
-      const sz =
-        (
-          heights[z1 * resolution + x] -
-          heights[z0 * resolution + x]
-        ) /
-        Math.max(
-          (z1 - z0) * dz,
-          0.000001
-        );
-
-      const nx = -sx;
-      const ny = 1;
-      const nz = -sz;
-
-      const length =
-        Math.hypot(
-          nx,
-          ny,
-          nz
-        ) || 1;
-
-      const index =
-        z * resolution + x;
-
-      normalX[index] =
-        nx / length;
-
-      normalY[index] =
-        ny / length;
-
-      normalZ[index] =
-        nz / length;
+  for (let z = 0; z < resolution; z++) {
+    for (let x = 0; x < resolution; x++) {
+      updateNodeNormal(x, z);
     }
   }
-
-  return {
-    normalX,
-    normalY,
-    normalZ
-  };
 }
 
 
@@ -1584,7 +1615,8 @@ function createTerrain(
   resolution,
   sizeX,
   sizeZ,
-  sourceType = "procedural"
+  sourceType = "procedural",
+  toFile = proceduralToFile
 ) {
   if (terrainMesh) {
     scene.remove(terrainMesh);
@@ -1618,7 +1650,14 @@ function createTerrain(
   scene.add(terrainMesh);
 
   const originalGeometry =
-    geometry.clone();
+    new THREE.BufferGeometry();
+
+  originalGeometry.setAttribute(
+    "position",
+    geometry.getAttribute("position").clone()
+  );
+
+  originalGeometry.setIndex(geometry.index);
 
   originalTerrainMesh =
     new THREE.Mesh(
@@ -1633,60 +1672,166 @@ function createTerrain(
 
   scene.add(originalTerrainMesh);
 
-  const normalField =
-    buildNormalField(
-      heights,
-      resolution,
-      sizeX,
-      sizeZ
-    );
-
   terrainState = {
     heights,
-
-    originalHeights:
-      heights.slice(),
+    originalHeights: heights.slice(),
 
     resolution,
     sizeX,
     sizeZ,
     sourceType,
 
-    normalX:
-      normalField.normalX,
+    // Converts model coordinates back to the coordinates of the file.
+    toFile,
 
-    normalY:
-      normalField.normalY,
+    // Shared with the terrain mesh.
+    normals: geometry.getAttribute("normal").array,
 
-    normalZ:
-      normalField.normalZ,
+    pending: new Float32Array(heights.length),
+    touched: new Set(),
 
-    pending:
-      new Float32Array(
-        heights.length
-      ),
-
-    touched:
-      new Set(),
+    // Nodes that differ from the original terrain.
+    changed: new Set(),
 
     evolutionTime: 0
   };
 
+  updateAllNormals();
   createOverlay();
   fitCamera();
   updateSourceVisuals();
+  updateTerrainInfo();
+}
+
+
+function proceduralToFile(x, y, z, target) {
+  // The app is Y-up, exported files are Z-up.
+  target[0] = x;
+  target[1] = -z;
+  target[2] = y;
+}
+
+
+function updateTerrainInfo() {
+  const { resolution, sizeX, sizeZ } = terrainState;
+  const metres = (value) =>
+    value < 10
+      ? value.toFixed(2)
+      : Math.round(value).toLocaleString("en-US");
+
+  ui.terrainInfo.textContent =
+    `${metres(sizeX)} × ${metres(sizeZ)} m · CELL ` +
+    `${(sizeX / (resolution - 1)).toPrecision(3)} × ` +
+    `${(sizeZ / (resolution - 1)).toPrecision(3)} m`;
+}
+
+
+function requestedResolution() {
+  return Math.round(
+    clamp(
+      params.terrainResolution,
+      MIN_TERRAIN_RESOLUTION,
+      MAX_TERRAIN_RESOLUTION
+    )
+  );
+}
+
+
+// Rebuilds the current terrain after a change of resolution or scale and
+// keeps the source at the same place on it.
+function rebuildTerrain() {
+  const previous = terrainState;
+
+  if (terrainModel) {
+    modelToTerrain();
+  } else {
+    createProceduralTerrain();
+  }
+
+  if (previous) {
+    const fx = terrainState.sizeX / previous.sizeX;
+    const fz = terrainState.sizeZ / previous.sizeZ;
+
+    source.center.set(source.center.x * fx, source.center.y * fz);
+
+    for (const point of source.polygon || []) {
+      point.set(point.x * fx, point.y * fz);
+    }
+  }
+
+  resetSimulation();
+}
+
+
+/*
+  Puts the source on a slope from which material can travel far: samples a
+  coarse grid, follows the steepest descent for up to 1500 m and keeps the
+  start point with the largest drop. A starting suggestion, not an
+  assessment of where debris flows are released.
+*/
+function placeSourceOnSlope() {
+  const { resolution, sizeX, sizeZ } = terrainState;
+  const step = Math.max(sizeX, sizeZ) / (resolution - 1);
+  const samples = 28;
+
+  let bestDrop = 0;
+  source.polygon = null;
+  source.center.set(0, 0);
+
+  for (let row = 0; row < samples; row++) {
+    for (let column = 0; column < samples; column++) {
+      const startX = (0.1 + (0.8 * column) / (samples - 1) - 0.5) * sizeX;
+      const startZ = (0.1 + (0.8 * row) / (samples - 1) - 0.5) * sizeZ;
+      const slope =
+        THREE.MathUtils.radToDeg(
+          Math.acos(clamp(terrainNormalAt(startX, startZ).y, 0, 1))
+        );
+
+      if (slope < 25 || slope > 42) {
+        continue;
+      }
+
+      const startHeight = terrainHeightAt(startX, startZ);
+      let x = startX;
+      let z = startZ;
+      let height = startHeight;
+
+      for (let travelled = 0; travelled < 1500; travelled += step) {
+        const normal = terrainNormalAt(x, z);
+        const length = Math.hypot(normal.x, normal.z);
+
+        if (length < 0.02) {
+          break;
+        }
+
+        x += (normal.x / length) * step;
+        z += (normal.z / length) * step;
+
+        const next = terrainHeightAt(x, z);
+
+        if (
+          next >= height ||
+          Math.abs(x) > sizeX * 0.48 ||
+          Math.abs(z) > sizeZ * 0.48
+        ) {
+          break;
+        }
+
+        height = next;
+      }
+
+      if (startHeight - height > bestDrop) {
+        bestDrop = startHeight - height;
+        source.center.set(startX, startZ);
+      }
+    }
+  }
 }
 
 
 function createProceduralTerrain() {
   const resolution =
-    Math.round(
-      clamp(
-        params.terrainResolution,
-        64,
-        384
-      )
-    );
+    requestedResolution();
 
   const sizeX =
     TERRAIN_SIZE *
@@ -1928,7 +2073,11 @@ function createOverlay() {
   }
 
   overlayGeometry =
-    terrainMesh.geometry.clone();
+    new THREE.BufferGeometry();
+
+  overlayGeometry.setIndex(
+    terrainMesh.geometry.index
+  );
 
   overlayGeometry.setAttribute(
     "position",
@@ -2016,115 +2165,51 @@ function createOverlay() {
 }
 
 
-function updateOverlay() {
-  if (
-    !overlayGeometry ||
-    !terrainState ||
-    !terrainMesh
-  ) {
+function updateOverlay(nodes = null) {
+  // Hidden overlays are brought up to date when they are switched on.
+  if (!overlayGeometry || !terrainState || !params.showChangeOverlay) {
     return;
   }
 
-  const positions =
-    overlayGeometry
-      .getAttribute("position")
-      .array;
+  const position = overlayGeometry.getAttribute("position");
+  const color = overlayGeometry.getAttribute("overlayColor");
+  const alpha = overlayGeometry.getAttribute("overlayAlpha");
+  const { heights, originalHeights, sizeX, sizeZ } = terrainState;
 
-  const colors =
-    overlayGeometry
-      .getAttribute("overlayColor")
-      .array;
+  const scale = Math.max(params.changeOverlayScale, 0.000001);
+  const offset = Math.max(0.08, Math.max(sizeX, sizeZ) * 0.0001);
 
-  const alpha =
-    overlayGeometry
-      .getAttribute("overlayAlpha")
-      .array;
+  function updateNode(i) {
+    const delta = heights[i] - originalHeights[i];
+    const c = i * 3;
 
-  const {
-    heights,
-    originalHeights
-  } = terrainState;
+    position.array[c + 1] = heights[i] + offset;
 
-  const scale =
-    Math.max(
-      params.changeOverlayScale,
-      0.000001
-    );
+    if (Math.abs(delta) < 0.0001) {
+      alpha.array[i] = 0;
+      return;
+    }
 
-  const box =
-    terrainMesh.geometry.boundingBox;
+    color.array[c] = delta > 0 ? 0.05 : 1;
+    color.array[c + 1] = delta > 0 ? 0.35 : 0.06;
+    color.array[c + 2] = delta > 0 ? 1 : 0.03;
+    alpha.array[i] =
+      0.1 + clamp(Math.abs(delta) / scale, 0, 1) * 0.7;
+  }
 
-  const terrainSize =
-    box.getSize(
-      new THREE.Vector3()
-    );
-
-  const overlayOffset =
-    Math.max(
-      0.08,
-      Math.max(
-        terrainSize.x,
-        terrainSize.y,
-        terrainSize.z
-      ) * 0.0001
-    );
-
-  for (
-    let i = 0;
-    i < heights.length;
-    i++
-  ) {
-    const delta =
-      heights[i] -
-      originalHeights[i];
-
-    positions[i * 3 + 1] =
-      heights[i] + overlayOffset;
-
-    const intensity =
-      clamp(
-        Math.abs(delta) / scale,
-        0,
-        1
-      );
-
-    if (
-      Math.abs(delta) < 0.000001
-    ) {
-      colors[i * 3] = 0;
-      colors[i * 3 + 1] = 0;
-      colors[i * 3 + 2] = 0;
-      alpha[i] = 0;
-    } else if (delta > 0) {
-      colors[i * 3] = 0.05;
-      colors[i * 3 + 1] = 0.35;
-      colors[i * 3 + 2] = 1;
-
-      alpha[i] =
-        0.1 +
-        intensity * 0.7;
-    } else {
-      colors[i * 3] = 1;
-      colors[i * 3 + 1] = 0.06;
-      colors[i * 3 + 2] = 0.03;
-
-      alpha[i] =
-        0.1 +
-        intensity * 0.7;
+  if (nodes) {
+    for (const node of nodes) {
+      updateNode(node);
+    }
+  } else {
+    for (let i = 0; i < heights.length; i++) {
+      updateNode(i);
     }
   }
 
-  overlayGeometry
-    .getAttribute("position")
-    .needsUpdate = true;
-
-  overlayGeometry
-    .getAttribute("overlayColor")
-    .needsUpdate = true;
-
-  overlayGeometry
-    .getAttribute("overlayAlpha")
-    .needsUpdate = true;
+  position.needsUpdate = true;
+  color.needsUpdate = true;
+  alpha.needsUpdate = true;
 }
 
 
@@ -2141,6 +2226,8 @@ function updateOverlayVisibility() {
     overlayMesh.visible =
       params.showChangeOverlay;
   }
+
+  updateOverlay();
 }
 
 
@@ -2193,6 +2280,9 @@ function fitCamera() {
     center.z + dimension * 0.72
   );
 
+  controls.maxDistance =
+    Math.max(5000, dimension * 8);
+
   controls.target.copy(center);
 
   controls.target.y +=
@@ -2207,167 +2297,80 @@ function fitCamera() {
 /* -------------------------------------------------------------------------- */
 
 function terrainNormalAt(x, z) {
-  if (
-    !terrainState ||
-    !terrainState.normalX
-  ) {
-    return scratchNormal.set(
-      0,
-      1,
-      0
-    );
+  if (!terrainState) {
+    return scratchNormal.set(0, 1, 0);
   }
 
-  const {
-    resolution,
-    normalX,
-    normalY,
-    normalZ
-  } = terrainState;
+  const { resolution, normals } = terrainState;
+  const { x0, z0, x1, z1, tx, tz } = terrainGridCoordinates(x, z);
 
-  const coordinates =
-    terrainGridCoordinates(
-      x,
-      z
-    );
+  const a = (z0 * resolution + x0) * 3;
+  const b = (z0 * resolution + x1) * 3;
+  const c = (z1 * resolution + x0) * 3;
+  const d = (z1 * resolution + x1) * 3;
 
-  if (!coordinates) {
-    return scratchNormal.set(
-      0,
-      1,
-      0
-    );
-  }
+  const wa = (1 - tx) * (1 - tz);
+  const wb = tx * (1 - tz);
+  const wc = (1 - tx) * tz;
+  const wd = tx * tz;
 
-  const {
-    x0,
-    z0,
-    x1,
-    z1,
-    tx,
-    tz
-  } = coordinates;
-
-  const index00 =
-    z0 * resolution + x0;
-
-  const index10 =
-    z0 * resolution + x1;
-
-  const index01 =
-    z1 * resolution + x0;
-
-  const index11 =
-    z1 * resolution + x1;
-
-  function interpolate(array) {
-    const a =
-      THREE.MathUtils.lerp(
-        array[index00],
-        array[index10],
-        tx
-      );
-
-    const b =
-      THREE.MathUtils.lerp(
-        array[index01],
-        array[index11],
-        tx
-      );
-
-    return THREE.MathUtils.lerp(
-      a,
-      b,
-      tz
-    );
-  }
-
-  const nx =
-    interpolate(normalX);
-
-  const ny =
-    interpolate(normalY);
-
-  const nz =
-    interpolate(normalZ);
-
-  const length =
-    Math.hypot(
-      nx,
-      ny,
-      nz
-    ) || 1;
-
-  return scratchNormal.set(
-    nx / length,
-    ny / length,
-    nz / length
-  );
+  return scratchNormal
+    .set(
+      normals[a] * wa + normals[b] * wb + normals[c] * wc + normals[d] * wd,
+      normals[a + 1] * wa + normals[b + 1] * wb +
+        normals[c + 1] * wc + normals[d + 1] * wd,
+      normals[a + 2] * wa + normals[b + 2] * wb +
+        normals[c + 2] * wc + normals[d + 2] * wd
+    )
+    .normalize();
 }
 
 
-function refreshTerrainGeometry(
-  updateSource = true
-) {
-  if (
-    !terrainState ||
-    !terrainMesh
-  ) {
-    return;
+// Updates mesh, normals and overlay for the given nodes only.
+function updateTerrainNodes(nodes) {
+  const { heights, resolution } = terrainState;
+  const position = terrainMesh.geometry.getAttribute("position");
+
+  for (const node of nodes) {
+    position.array[node * 3 + 1] = heights[node];
   }
 
-  const {
-    heights,
-    resolution,
-    sizeX,
-    sizeZ
-  } = terrainState;
+  for (const node of nodes) {
+    const x = node % resolution;
+    const z = (node - x) / resolution;
 
-  const positionAttribute =
-    terrainMesh.geometry.getAttribute(
-      "position"
-    );
-
-  const positions =
-    positionAttribute.array;
-
-  for (
-    let i = 0;
-    i < heights.length;
-    i++
-  ) {
-    positions[i * 3 + 1] =
-      heights[i];
+    updateNodeNormal(x, z);
+    if (x > 0) updateNodeNormal(x - 1, z);
+    if (x < resolution - 1) updateNodeNormal(x + 1, z);
+    if (z > 0) updateNodeNormal(x, z - 1);
+    if (z < resolution - 1) updateNodeNormal(x, z + 1);
   }
 
-  positionAttribute.needsUpdate = true;
+  position.needsUpdate = true;
+  terrainMesh.geometry.getAttribute("normal").needsUpdate = true;
 
-  terrainMesh.geometry.computeVertexNormals();
-  terrainMesh.geometry.computeBoundingBox();
-  terrainMesh.geometry.computeBoundingSphere();
+  updateOverlay(nodes);
+}
 
-  const normalField =
-    buildNormalField(
-      heights,
-      resolution,
-      sizeX,
-      sizeZ
-    );
 
-  terrainState.normalX =
-    normalField.normalX;
+// Restores a stored terrain state: changed nodes and their heights.
+function setChangedHeights(nodes, values) {
+  const { heights, originalHeights, changed } = terrainState;
+  const affected = new Set(changed);
 
-  terrainState.normalY =
-    normalField.normalY;
-
-  terrainState.normalZ =
-    normalField.normalZ;
-
-  updateOverlay();
-
-  if (updateSource) {
-    updateSourceVisuals();
+  for (const node of changed) {
+    heights[node] = originalHeights[node];
   }
+
+  changed.clear();
+
+  for (let i = 0; i < nodes.length; i++) {
+    heights[nodes[i]] = values[i];
+    changed.add(nodes[i]);
+    affected.add(nodes[i]);
+  }
+
+  updateTerrainNodes(affected);
 }
 
 
@@ -2778,7 +2781,7 @@ function startDirection(x, z) {
 }
 
 
-function sourceParticlePoints(count) {
+function sourceParticlePoints(count, diameter) {
   const polygon =
     sourcePolygon();
 
@@ -2794,17 +2797,16 @@ function sourceParticlePoints(count) {
         )
       );
 
-    const grid =
-      Math.ceil(
-        Math.sqrt(count)
-      );
+    // Never place parcels closer than one diameter; the rest is stacked.
+    const grid = Math.max(
+      1,
+      Math.min(
+        Math.ceil(Math.sqrt(count)),
+        Math.floor(side / diameter)
+      )
+    );
 
-    const spacing =
-      side /
-      Math.max(
-        grid,
-        1
-      );
+    const spacing = side / grid;
 
     const points = [];
 
@@ -2850,20 +2852,20 @@ function sourceParticlePoints(count) {
     box.expandByPoint(point);
   }
 
-  const grid =
-    Math.ceil(
-      Math.sqrt(count)
-    );
+  const extent = Math.max(
+    box.max.x - box.min.x,
+    box.max.y - box.min.y
+  );
 
-  const spacing =
-    Math.max(
-      box.max.x - box.min.x,
-      box.max.y - box.min.y
-    ) /
-    Math.max(
-      grid,
-      1
-    );
+  const grid = Math.max(
+    1,
+    Math.min(
+      Math.ceil(Math.sqrt(count)),
+      Math.floor(extent / diameter)
+    )
+  );
+
+  const spacing = extent / grid;
 
   const points = [];
 
@@ -2944,7 +2946,8 @@ function generateParticles() {
       count * 3
     );
 
-  const lastPositions =
+  // Last place at which the particle was seen moving.
+  const anchors =
     new Float32Array(
       count * 3
     );
@@ -2955,13 +2958,15 @@ function generateParticles() {
   const settled =
     new Float32Array(count);
 
-  const remaining =
+  // Sediment carried by each particle in m³.
+  const volumes =
+    new Float32Array(count).fill(parcelVolume);
+
+  const states =
     new Float32Array(count);
 
-  remaining.fill(1);
-
   const sourcePoints =
-    sourceParticlePoints(count);
+    sourceParticlePoints(count, radius * 2);
 
   let index = 0;
   let stackHeight = 0;
@@ -3020,9 +3025,9 @@ function generateParticles() {
         direction.y *
         params.startVelocity;
 
-      lastPositions[p] = x;
-      lastPositions[p + 1] = y;
-      lastPositions[p + 2] = z;
+      anchors[p] = x;
+      anchors[p + 1] = y;
+      anchors[p + 2] = z;
 
       index++;
 
@@ -3040,16 +3045,43 @@ function generateParticles() {
     count,
     positions,
     velocities,
-    lastPositions,
+    anchors,
     distances,
     settled,
-    remaining,
+    volumes,
+    states,
     radius,
     parcelVolume,
     stackHeight
   };
 
+  sediment.released = params.sourceVolume;
+  sediment.eroded = 0;
+  sediment.deposited = 0;
+  sediment.outflow = 0;
+
   updateParticleCountReadout();
+  updateSedimentReadout();
+}
+
+
+function updateSedimentReadout() {
+  let moving = 0;
+
+  for (let i = 0; i < particles.count; i++) {
+    if (particles.states[i] === PARTICLE_ACTIVE) {
+      moving += particles.volumes[i];
+    }
+  }
+
+  const cubicMetres = (value) =>
+    `${Math.round(value).toLocaleString("en-US")} m³`;
+
+  ui.sedimentReleased.textContent = cubicMetres(sediment.released);
+  ui.sedimentEroded.textContent = cubicMetres(sediment.eroded);
+  ui.sedimentDeposited.textContent = cubicMetres(sediment.deposited);
+  ui.sedimentOutflow.textContent = cubicMetres(sediment.outflow);
+  ui.sedimentMoving.textContent = cubicMetres(moving);
 }
 
 
@@ -3090,63 +3122,67 @@ function createParticleVisual() {
     )
   );
 
-  particleMaterial =
-    new THREE.ShaderMaterial({
-      uniforms: {
-        size: {
-          value:
-            particles.radius *
-            2 *
-            params.particleSize
+  particleGeometry.setAttribute(
+    "state",
+    new THREE.BufferAttribute(particles.states, 1)
+  );
+
+  particleMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      size: { value: 1 },
+      viewportHeight: { value: renderer.domElement.height },
+      minimumPixels: { value: 3 * renderer.getPixelRatio() }
+    },
+
+    vertexShader: `
+      attribute vec3 color;
+      attribute float state;
+      varying vec3 vColor;
+      uniform float size;
+      uniform float viewportHeight;
+      uniform float minimumPixels;
+
+      void main() {
+        vColor = color;
+
+        // Particles that left the model are not drawn.
+        if (state > 1.5) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          gl_PointSize = 0.0;
+          return;
         }
-      },
 
-      vertexShader: `
-        attribute vec3 color;
-        varying vec3 vColor;
-        uniform float size;
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
 
-        void main() {
-          vColor = color;
+        // World-space diameter projected to pixels.
+        gl_PointSize = clamp(
+          size * 0.5 * viewportHeight * projectionMatrix[1][1] /
+            max(0.1, -mvPosition.z),
+          minimumPixels,
+          40.0 * minimumPixels
+        );
 
-          vec4 mvPosition =
-            modelViewMatrix *
-            vec4(position, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+      }
+    `,
 
-          gl_PointSize =
-            clamp(
-              size *
-              (900.0 / max(1.0, -mvPosition.z)),
-              2.0,
-              80.0
-            );
+    fragmentShader: `
+      varying vec3 vColor;
 
-          gl_Position =
-            projectionMatrix *
-            mvPosition;
+      void main() {
+        if (length(gl_PointCoord - vec2(0.5)) > 0.5) {
+          discard;
         }
-      `,
 
-      fragmentShader: `
-        varying vec3 vColor;
+        gl_FragColor = vec4(vColor, 0.96);
+        #include <colorspace_fragment>
+      }
+    `,
 
-        void main() {
-          vec2 p =
-            gl_PointCoord -
-            vec2(0.5);
+    transparent: true,
+    depthWrite: false
+  });
 
-          if (length(p) > 0.5) {
-            discard;
-          }
-
-          gl_FragColor =
-            vec4(vColor, 0.96);
-        }
-      `,
-
-      transparent: true,
-      depthWrite: false
-    });
 
   particlePoints =
     new THREE.Points(
@@ -3193,183 +3229,76 @@ function colourFromMap(value, target) {
 
 
 function updateParticleColours() {
-  if (
-    !particles ||
-    !particleGeometry ||
-    !particleMaterial
-  ) {
+  if (!particles || !particleGeometry || !particleMaterial) {
     return;
   }
 
-  const colours =
-    particleGeometry
-      .getAttribute("color")
-      .array;
+  const { count, positions, velocities, distances, volumes, states } =
+    particles;
 
-  let maxSpeed = 0;
-  let maxDistance = 0;
+  const colours = particleGeometry.getAttribute("color");
+  const maximum = COLOR_SCALES[params.colorMode].max;
+  const cell = Math.max(particles.radius * 4, 5);
+  const thickness = new Map();
 
-  for (
-    let i = 0;
-    i < particles.count;
-    i++
-  ) {
-    const p =
-      i * 3;
+  const cellKey = (p) =>
+    Math.floor(positions[p] / cell) * 100003 +
+    Math.floor(positions[p + 2] / cell);
 
-    maxSpeed =
-      Math.max(
-        maxSpeed,
-        Math.hypot(
-          particles.velocities[p],
-          particles.velocities[p + 1],
-          particles.velocities[p + 2]
-        )
-      );
-
-    maxDistance =
-      Math.max(
-        maxDistance,
-        particles.distances[i]
-      );
-  }
-
-  const cell =
-    Math.max(
-      particles.radius * 4,
-      5
-    );
-
-  const thickness =
-    new Map();
-
-  if (
-    params.colorMode ===
-    "thickness"
-  ) {
-    for (
-      let i = 0;
-      i < particles.count;
-      i++
-    ) {
-      const p =
-        i * 3;
-
-      const key =
-        `${Math.floor(
-          particles.positions[p] / cell
-        )}:${
-          Math.floor(
-            particles.positions[p + 2] / cell
-          )
-        }`;
-
-      thickness.set(
-        key,
-        (
-          thickness.get(key) ||
-          0
-        ) +
-        particles.parcelVolume
-      );
+  if (params.colorMode === "thickness") {
+    for (let i = 0; i < count; i++) {
+      if (states[i] === PARTICLE_ACTIVE) {
+        const key = cellKey(i * 3);
+        thickness.set(key, (thickness.get(key) || 0) + volumes[i]);
+      }
     }
   }
 
-  let maxThickness = 0;
+  const colour = new THREE.Color();
 
-  for (
-    const volume of thickness.values()
-  ) {
-    maxThickness =
-      Math.max(
-        maxThickness,
-        volume / (cell * cell)
-      );
-  }
-
-  const colour =
-    new THREE.Color();
-
-  for (
-    let i = 0;
-    i < particles.count;
-    i++
-  ) {
-    const p =
-      i * 3;
-
+  for (let i = 0; i < count; i++) {
+    const p = i * 3;
     let value = 0;
 
-    if (
-      params.colorMode ===
-      "distance"
-    ) {
-      value =
-        maxDistance > 0
-          ? particles.distances[i] /
-            maxDistance
-          : 0;
-    } else if (
-      params.colorMode ===
-      "thickness"
-    ) {
-      const key =
-        `${Math.floor(
-          particles.positions[p] / cell
-        )}:${
-          Math.floor(
-            particles.positions[p + 2] / cell
-          )
-        }`;
-
-      const localThickness =
-        (
-          thickness.get(key) ||
-          0
-        ) /
-        (cell * cell);
-
-      value =
-        maxThickness > 0
-          ? localThickness /
-            maxThickness
-          : 0;
+    if (params.colorMode === "distance") {
+      value = distances[i];
+    } else if (params.colorMode === "thickness") {
+      value = (thickness.get(cellKey(p)) || 0) / (cell * cell);
     } else {
-      const speed =
-        Math.hypot(
-          particles.velocities[p],
-          particles.velocities[p + 1],
-          particles.velocities[p + 2]
-        );
-
-      value =
-        maxSpeed > 0
-          ? speed / maxSpeed
-          : 0.15;
+      value = Math.hypot(
+        velocities[p],
+        velocities[p + 1],
+        velocities[p + 2]
+      );
     }
 
-    colourFromMap(
-      value,
-      colour
-    );
+    colourFromMap(value / maximum, colour);
 
-    colours[p] = colour.r;
-    colours[p + 1] = colour.g;
-    colours[p + 2] = colour.b;
+    colours.array[p] = colour.r;
+    colours.array[p + 1] = colour.g;
+    colours.array[p + 2] = colour.b;
   }
 
-  particleGeometry
-    .getAttribute("color")
-    .needsUpdate = true;
+  colours.needsUpdate = true;
+  particleGeometry.getAttribute("position").needsUpdate = true;
+  particleGeometry.getAttribute("state").needsUpdate = true;
 
   particleMaterial.uniforms.size.value =
-    clamp(
-      particles.radius *
-      2 *
-      params.particleSize,
-      0.15,
-      8
-    );
+    Math.max(particles.radius * 2 * params.particleSize, 0.15);
+}
+
+
+function updateColorLegend() {
+  const { label, unit, max } = COLOR_SCALES[params.colorMode];
+
+  ui.colorLegendTitle.textContent = `${label} (${unit})`;
+  ui.colorLegendBar.style.background =
+    `linear-gradient(90deg, ${COLOR_STOPS.join(", ")})`;
+  ui.colorLegendMid.textContent = formatNumber(max / 2);
+  ui.colorLegendMax.textContent = `≥ ${formatNumber(max)}`;
+
+  ui.colorScaleMax.value = String(max);
+  ui.colorScaleUnit.textContent = unit;
 }
 
 
@@ -3401,6 +3330,91 @@ function isNearTerrain(x, y, z) {
 }
 
 
+// Hashed uniform grid: only particles in adjacent cells are compared.
+const GRID_BUCKETS = 16384;
+const gridHead = new Int32Array(GRID_BUCKETS);
+let gridNext = new Int32Array(0);
+let gridCells = new Int32Array(0);
+let gridSize = 1;
+
+function gridBucket(cx, cy, cz) {
+  return (
+    Math.imul(cx, 73856093) ^
+    Math.imul(cy, 19349663) ^
+    Math.imul(cz, 83492791)
+  ) & (GRID_BUCKETS - 1);
+}
+
+function buildParticleGrid(size) {
+  const { count, positions } = particles;
+
+  if (gridNext.length < count) {
+    gridNext = new Int32Array(count);
+    gridCells = new Int32Array(count * 3);
+  }
+
+  gridSize = size;
+  gridHead.fill(-1);
+
+  for (let i = count - 1; i >= 0; i--) {
+    if (particles.states[i] !== PARTICLE_ACTIVE) {
+      continue;
+    }
+
+    const p = i * 3;
+    const cx = Math.floor(positions[p] / size);
+    const cy = Math.floor(positions[p + 1] / size);
+    const cz = Math.floor(positions[p + 2] / size);
+    const bucket = gridBucket(cx, cy, cz);
+
+    gridCells[p] = cx;
+    gridCells[p + 1] = cy;
+    gridCells[p + 2] = cz;
+    gridNext[i] = gridHead[bucket];
+    gridHead[bucket] = i;
+  }
+}
+
+// Calls visit(i, j) once per candidate pair, with j > i.
+function forEachNeighbourPair(size, visit) {
+  buildParticleGrid(size);
+
+  for (let i = 0; i < particles.count; i++) {
+    if (particles.states[i] !== PARTICLE_ACTIVE) {
+      continue;
+    }
+
+    const p = i * 3;
+    const cx = gridCells[p];
+    const cy = gridCells[p + 1];
+    const cz = gridCells[p + 2];
+
+    for (let x = cx - 1; x <= cx + 1; x++) {
+      for (let y = cy - 1; y <= cy + 1; y++) {
+        for (let z = cz - 1; z <= cz + 1; z++) {
+          let j = gridHead[gridBucket(x, y, z)];
+
+          while (j !== -1) {
+            const q = j * 3;
+
+            if (
+              j > i &&
+              gridCells[q] === x &&
+              gridCells[q + 1] === y &&
+              gridCells[q + 2] === z
+            ) {
+              visit(i, j);
+            }
+
+            j = gridNext[j];
+          }
+        }
+      }
+    }
+  }
+}
+
+
 function applyCohesion(dt) {
   if (
     params.particleCohesion <= 0
@@ -3419,21 +3433,9 @@ function applyCohesion(dt) {
     radius *
     INTERNAL_COHESION_RANGE;
 
-  for (
-    let i = 0;
-    i < particles.count;
-    i++
-  ) {
-    const pi =
-      i * 3;
-
-    for (
-      let j = i + 1;
-      j < particles.count;
-      j++
-    ) {
-      const pj =
-        j * 3;
+  forEachNeighbourPair(range, (i, j) => {
+      const pi = i * 3;
+      const pj = j * 3;
 
       const dx =
         particles.positions[pj] -
@@ -3459,7 +3461,7 @@ function applyCohesion(dt) {
         distance >= range ||
         distance < 0.000001
       ) {
-        continue;
+        return;
       }
 
       const amount =
@@ -3504,8 +3506,7 @@ function applyCohesion(dt) {
 
       particles.velocities[pj + 2] -=
         nz * impulse;
-    }
-  }
+  });
 }
 
 
@@ -3515,6 +3516,10 @@ function integrateParticles(dt) {
     i < particles.count;
     i++
   ) {
+    if (particles.states[i] !== PARTICLE_ACTIVE) {
+      continue;
+    }
+
     const p =
       i * 3;
 
@@ -3577,6 +3582,26 @@ function integrateParticles(dt) {
         normalGravity * nz;
     }
 
+    // Tangential speed before gravity decides whether static friction holds.
+    let resting = false;
+
+    if (contact) {
+      const vn = vx * nx + vy * ny + vz * nz;
+      const speedBefore = Math.hypot(
+        vx - nx * vn,
+        vy - ny * vn,
+        vz - nz * vn
+      );
+
+      resting =
+        speedBefore < SETTLE_SPEED &&
+        Math.hypot(gx, gy, gz) <=
+          params.particleTerrainFriction *
+          INTERNAL_STATIC_FRICTION_MULTIPLIER *
+          GRAVITY *
+          Math.max(ny, 0.1);
+    }
+
     vx += gx * dt;
     vy += gy * dt;
     vz += gz * dt;
@@ -3614,13 +3639,19 @@ function integrateParticles(dt) {
           tangentSpeed /
           INTERNAL_TERRAIN_DRAG_LENGTH;
 
-        const factor =
-          Math.max(
-            0,
-            1 -
-            drag * dt /
-            tangentSpeed
-          );
+        // Turbulent drag plus Coulomb friction, applied before the
+        // particle moves and for every particle in the contact band.
+        const friction =
+          params.particleTerrainFriction *
+          GRAVITY *
+          Math.max(ny, 0.1);
+
+        const factor = resting
+          ? 0
+          : Math.max(
+              0,
+              1 - ((drag + friction) * dt) / tangentSpeed
+            );
 
         tx *= factor;
         ty *= factor;
@@ -3656,173 +3687,37 @@ function integrateParticles(dt) {
 }
 
 
-function resolveTerrainContacts(dt) {
-  for (
-    let i = 0;
-    i < particles.count;
-    i++
-  ) {
-    const p =
-      i * 3;
-
-    const x =
-      particles.positions[p];
-
-    const z =
-      particles.positions[p + 2];
-
-    const surface =
-      particleSurface(
-        x,
-        z
-      );
-
-    if (
-      particles.positions[p + 1] >
-      surface
-    ) {
+function resolveTerrainContacts() {
+  // Position projection and removal of inward velocity only.
+  // Friction is applied in integrateParticles().
+  for (let i = 0; i < particles.count; i++) {
+    if (particles.states[i] !== PARTICLE_ACTIVE) {
       continue;
     }
 
-    particles.positions[p + 1] =
-      surface;
+    const p = i * 3;
+    const x = particles.positions[p];
+    const z = particles.positions[p + 2];
+    const surface = particleSurface(x, z);
 
-    const normal =
-      terrainNormalAt(
-        x,
-        z
-      );
+    if (particles.positions[p + 1] > surface) {
+      continue;
+    }
 
-    let vx =
-      particles.velocities[p];
+    particles.positions[p + 1] = surface;
 
-    let vy =
-      particles.velocities[p + 1];
-
-    let vz =
-      particles.velocities[p + 2];
+    const normal = terrainNormalAt(x, z);
 
     const normalVelocity =
-      vx * normal.x +
-      vy * normal.y +
-      vz * normal.z;
+      particles.velocities[p] * normal.x +
+      particles.velocities[p + 1] * normal.y +
+      particles.velocities[p + 2] * normal.z;
 
-    if (
-      normalVelocity < 0
-    ) {
-      vx -=
-        normal.x *
-        normalVelocity;
-
-      vy -=
-        normal.y *
-        normalVelocity;
-
-      vz -=
-        normal.z *
-        normalVelocity;
+    if (normalVelocity < 0) {
+      particles.velocities[p] -= normal.x * normalVelocity;
+      particles.velocities[p + 1] -= normal.y * normalVelocity;
+      particles.velocities[p + 2] -= normal.z * normalVelocity;
     }
-
-    const correctedNormalVelocity =
-      Math.max(
-        vx * normal.x +
-        vy * normal.y +
-        vz * normal.z,
-        0
-      );
-
-    let tx =
-      vx -
-      normal.x *
-      correctedNormalVelocity;
-
-    let ty =
-      vy -
-      normal.y *
-      correctedNormalVelocity;
-
-    let tz =
-      vz -
-      normal.z *
-      correctedNormalVelocity;
-
-    const speed =
-      Math.hypot(
-        tx,
-        ty,
-        tz
-      );
-
-    const slope =
-      Math.sqrt(
-        Math.max(
-          0,
-          1 -
-          normal.y *
-          normal.y
-        )
-      );
-
-    const support =
-      Math.max(
-        normal.y,
-        0.1
-      );
-
-    const kineticFriction =
-      params.particleTerrainFriction *
-      GRAVITY *
-      support;
-
-    const staticFriction =
-      params.particleTerrainFriction *
-      INTERNAL_STATIC_FRICTION_MULTIPLIER *
-      GRAVITY *
-      support;
-
-    const downhillAcceleration =
-      GRAVITY * slope;
-
-    if (
-      speed < SETTLE_SPEED &&
-      downhillAcceleration <=
-        staticFriction
-    ) {
-      tx = 0;
-      ty = 0;
-      tz = 0;
-    } else if (
-      speed > 0.000001
-    ) {
-      const factor =
-        Math.max(
-          0,
-          (
-            speed -
-            kineticFriction * dt
-          ) /
-          speed
-        );
-
-      tx *= factor;
-      ty *= factor;
-      tz *= factor;
-    }
-
-    particles.velocities[p] =
-      tx +
-      normal.x *
-      correctedNormalVelocity;
-
-    particles.velocities[p + 1] =
-      ty +
-      normal.y *
-      correctedNormalVelocity;
-
-    particles.velocities[p + 2] =
-      tz +
-      normal.z *
-      correctedNormalVelocity;
   }
 }
 
@@ -3834,21 +3729,9 @@ function resolveParticleContacts() {
       0.1
     );
 
-  for (
-    let i = 0;
-    i < particles.count;
-    i++
-  ) {
-    const pi =
-      i * 3;
-
-    for (
-      let j = i + 1;
-      j < particles.count;
-      j++
-    ) {
-      const pj =
-        j * 3;
+  forEachNeighbourPair(diameter, (i, j) => {
+      const pi = i * 3;
+      const pj = j * 3;
 
       const dx =
         particles.positions[pj] -
@@ -3873,7 +3756,7 @@ function resolveParticleContacts() {
         distance >= diameter ||
         distance < 0.000001
       ) {
-        continue;
+        return;
       }
 
       const nx =
@@ -4019,8 +3902,7 @@ function resolveParticleContacts() {
         particles.velocities[pj + 2] +=
           uz * impulse;
       }
-    }
-  }
+  });
 }
 
 
@@ -4132,229 +4014,172 @@ function addTerrainChange(
 }
 
 
-function terrainEvolution(dt) {
-  if (
-    !params.terrainEvolutionEnabled ||
-    !terrainState
-  ) {
+// Moves sediment from a particle to the terrain.
+function depositFromParticle(i, volume) {
+  const p = i * 3;
+
+  addTerrainChange(
+    particles.positions[p],
+    particles.positions[p + 2],
+    volume
+  );
+
+  sediment.deposited += volume;
+  particles.volumes[i] -= volume;
+}
+
+
+function markParticleDeposited(i) {
+  const p = i * 3;
+
+  depositFromParticle(i, particles.volumes[i]);
+
+  particles.volumes[i] = 0;
+  particles.states[i] = PARTICLE_DEPOSITED;
+  particles.velocities[p] = 0;
+  particles.velocities[p + 1] = 0;
+  particles.velocities[p + 2] = 0;
+}
+
+
+/*
+  Transfers pending change to the heightfield. The rate limit keeps the
+  surface stable; whatever exceeds it stays pending and is applied later, so
+  no volume is lost.
+*/
+function applyPendingTerrainChange(limit = MAX_TERRAIN_CHANGE_PER_UPDATE) {
+  const { heights, pending, touched, changed } = terrainState;
+
+  if (touched.size === 0) {
     return;
   }
 
-  for (
-    let i = 0;
-    i < particles.count;
-    i++
-  ) {
-    const p =
-      i * 3;
+  const nodes = Array.from(touched);
+
+  for (const node of nodes) {
+    const before = heights[node];
+
+    heights[node] += clamp(pending[node], -limit, limit);
+
+    // Subtract what was really added: heights are stored with limited
+    // precision, and the remainder must not be lost.
+    pending[node] -= heights[node] - before;
+    changed.add(node);
+
+    if (Math.abs(pending[node]) < 0.0005) {
+      touched.delete(node);
+    }
+  }
+
+  updateTerrainNodes(nodes);
+
+  // Deposited particles stay visible on top of the deposit.
+  for (let i = 0; i < particles.count; i++) {
+    if (particles.states[i] === PARTICLE_DEPOSITED) {
+      const p = i * 3;
+
+      particles.positions[p + 1] = particleSurface(
+        particles.positions[p],
+        particles.positions[p + 2]
+      );
+    }
+  }
+}
+
+
+function terrainEvolution(dt) {
+  if (!params.terrainEvolutionEnabled || !terrainState) {
+    return;
+  }
+
+  const { positions, velocities, volumes, states, parcelVolume } =
+    particles;
+
+  for (let i = 0; i < particles.count; i++) {
+    const p = i * 3;
+    const x = positions[p];
+    const z = positions[p + 2];
 
     if (
-      !isNearTerrain(
-        particles.positions[p],
-        particles.positions[p + 1],
-        particles.positions[p + 2]
-      )
+      states[i] !== PARTICLE_ACTIVE ||
+      !isNearTerrain(x, positions[p + 1], z)
     ) {
       continue;
     }
 
-    const x =
-      particles.positions[p];
+    const normal = terrainNormalAt(x, z);
+    const vx = velocities[p];
+    const vy = velocities[p + 1];
+    const vz = velocities[p + 2];
+    const vn = vx * normal.x + vy * normal.y + vz * normal.z;
 
-    const z =
-      particles.positions[p + 2];
+    const speed = Math.hypot(
+      vx - normal.x * vn,
+      vy - normal.y * vn,
+      vz - normal.z * vn
+    );
 
-    const normal =
-      terrainNormalAt(
-        x,
-        z
-      );
-
-    const vx =
-      particles.velocities[p];
-
-    const vy =
-      particles.velocities[p + 1];
-
-    const vz =
-      particles.velocities[p + 2];
-
-    const normalVelocity =
-      vx * normal.x +
-      vy * normal.y +
-      vz * normal.z;
-
-    const tx =
-      vx -
-      normal.x *
-      normalVelocity;
-
-    const ty =
-      vy -
-      normal.y *
-      normalVelocity;
-
-    const tz =
-      vz -
-      normal.z *
-      normalVelocity;
-
-    const speed =
-      Math.hypot(
-        tx,
-        ty,
-        tz
-      );
-
-    const slope =
-      Math.sqrt(
-        Math.max(
-          0,
-          1 -
-          normal.y *
-          normal.y
-        )
-      );
+    const slope = Math.sqrt(
+      Math.max(0, 1 - normal.y * normal.y)
+    );
 
     if (
-      speed >
-        params.erosionStartSpeed &&
+      speed > params.erosionStartSpeed &&
       slope > MIN_EROSION_SLOPE
     ) {
-      const speedFactor =
-        clamp(
-          (
-            speed -
-            params.erosionStartSpeed
-          ) /
-          EROSION_SPEED_SCALE,
-          0,
-          1
-        );
+      const speedFactor = clamp(
+        (speed - params.erosionStartSpeed) / EROSION_SPEED_SCALE,
+        0,
+        1
+      );
 
-      const slopeFactor =
-        clamp(
-          (
-            slope -
-            MIN_EROSION_SLOPE
-          ) /
-          0.6,
-          0,
-          1
-        );
-
-      const activity =
-        speedFactor *
-        (
-          0.25 +
-          0.75 *
-          slopeFactor
-        );
+      const slopeFactor = clamp(
+        (slope - MIN_EROSION_SLOPE) / 0.6,
+        0,
+        1
+      );
 
       const volume =
-        particles.parcelVolume *
-        (
-          params.erosionRate / 100
-        ) *
-        activity *
+        parcelVolume *
+        (params.erosionRate / 100) *
+        speedFactor *
+        (0.25 + 0.75 * slopeFactor) *
         dt *
         2;
 
-      addTerrainChange(
-        x,
-        z,
-        -volume
-      );
-    }
-
-    if (
+      // Eroded material joins the flow.
+      addTerrainChange(x, z, -volume);
+      volumes[i] += volume;
+      sediment.eroded += volume;
+    } else if (
       particles.distances[i] > 0.5 &&
       particles.settled[i] > 0.1 &&
-      speed < params.depositionSpeed &&
-      particles.remaining[i] > 0
+      speed < params.depositionSpeed
     ) {
       const activity =
-        clamp(
-          1 -
-          speed /
-          Math.max(
-            params.depositionSpeed,
-            0.000001
-          ),
-          0,
-          1
-        );
+        1 - speed / Math.max(params.depositionSpeed, 0.000001);
 
       const amount =
-        particles.parcelVolume *
-        (
-          params.depositionRate / 100
-        ) *
+        parcelVolume *
+        (params.depositionRate / 100) *
         activity *
         dt *
         2;
 
-      const available =
-        particles.parcelVolume *
-        particles.remaining[i];
-
-      const deposited =
-        Math.min(
-          amount,
-          available
-        );
-
-      addTerrainChange(
-        x,
-        z,
-        deposited
-      );
-
-      particles.remaining[i] =
-        clamp(
-          particles.remaining[i] -
-          deposited /
-          particles.parcelVolume,
-          0,
-          1
-        );
+      if (volumes[i] - amount < parcelVolume * 0.01) {
+        markParticleDeposited(i);
+      } else {
+        depositFromParticle(i, amount);
+      }
     }
   }
 
   terrainState.evolutionTime += dt;
 
-  if (
-    terrainState.evolutionTime <
-    TERRAIN_UPDATE_INTERVAL
-  ) {
-    return;
+  if (terrainState.evolutionTime >= TERRAIN_UPDATE_INTERVAL) {
+    terrainState.evolutionTime = 0;
+    applyPendingTerrainChange();
   }
-
-  terrainState.evolutionTime = 0;
-
-  for (
-    const index of terrainState.touched
-  ) {
-    const delta =
-      clamp(
-        terrainState.pending[index],
-        -MAX_TERRAIN_CHANGE_PER_UPDATE,
-        MAX_TERRAIN_CHANGE_PER_UPDATE
-      );
-
-    terrainState.heights[index] =
-      Math.max(
-        0,
-        terrainState.heights[index] +
-        delta
-      );
-
-    terrainState.pending[index] = 0;
-  }
-
-  terrainState.touched.clear();
-
-  refreshTerrainGeometry();
 }
 
 
@@ -4362,108 +4187,114 @@ function terrainEvolution(dt) {
 /* Physics update                                                             */
 /* -------------------------------------------------------------------------- */
 
+// Particles that cross the edge of the terrain are counted as outflow.
+function removeOutflow() {
+  const halfX = terrainState.sizeX * 0.5;
+  const halfZ = terrainState.sizeZ * 0.5;
+
+  for (let i = 0; i < particles.count; i++) {
+    const p = i * 3;
+
+    if (
+      particles.states[i] === PARTICLE_ACTIVE &&
+      (
+        Math.abs(particles.positions[p]) > halfX ||
+        Math.abs(particles.positions[p + 2]) > halfZ
+      )
+    ) {
+      sediment.outflow += particles.volumes[i];
+
+      particles.volumes[i] = 0;
+      particles.states[i] = PARTICLE_OUTFLOW;
+      particles.velocities[p] = 0;
+      particles.velocities[p + 1] = 0;
+      particles.velocities[p + 2] = 0;
+    }
+  }
+}
+
+
+function finishSimulation() {
+  // The flow has stopped: place what the particles still carry.
+  if (params.terrainEvolutionEnabled && params.depositionRate > 0) {
+    for (let i = 0; i < particles.count; i++) {
+      if (
+        particles.states[i] === PARTICLE_ACTIVE &&
+        particles.distances[i] > 0.5
+      ) {
+        markParticleDeposited(i);
+      }
+    }
+  }
+
+  applyPendingTerrainChange(Infinity);
+
+  params.running = false;
+  ui.playButton.textContent = "PLAY";
+  setStatus("FINISHED");
+  captureSimulationFrame(true);
+}
+
+
 function updatePhysics(dt) {
   if (!particles) {
     return;
   }
 
-  for (
-    let i = 0;
-    i < particles.count;
-    i++
-  ) {
-    const p =
-      i * 3;
-
-    particles.lastPositions[p] =
-      particles.positions[p];
-
-    particles.lastPositions[p + 1] =
-      particles.positions[p + 1];
-
-    particles.lastPositions[p + 2] =
-      particles.positions[p + 2];
-  }
+  const { positions, velocities, anchors, settled, distances, states } =
+    particles;
 
   applyCohesion(dt);
   integrateParticles(dt);
   resolveParticleContacts();
-  resolveTerrainContacts(dt);
+  resolveTerrainContacts();
+  removeOutflow();
   terrainEvolution(dt);
 
+  const settleDistance = particles.radius * SETTLE_DISTANCE;
   let allSettled = true;
 
-  for (
-    let i = 0;
-    i < particles.count;
-    i++
-  ) {
-    const p =
-      i * 3;
-
-    const dx =
-      particles.positions[p] -
-      particles.lastPositions[p];
-
-    const dy =
-      particles.positions[p + 1] -
-      particles.lastPositions[p + 1];
-
-    const dz =
-      particles.positions[p + 2] -
-      particles.lastPositions[p + 2];
-
-    const movement =
-      Math.hypot(
-        dx,
-        dy,
-        dz
-      );
-
-    particles.distances[i] +=
-      movement;
-
-    const speed =
-      Math.hypot(
-        particles.velocities[p],
-        particles.velocities[p + 1],
-        particles.velocities[p + 2]
-      );
-
-    if (
-      speed < SETTLE_SPEED &&
-      movement < 0.001
-    ) {
-      particles.settled[i] += dt;
-
-      if (
-        particles.settled[i] > 0.25
-      ) {
-        particles.velocities[p] = 0;
-        particles.velocities[p + 1] = 0;
-        particles.velocities[p + 2] = 0;
-      }
-    } else {
-      particles.settled[i] = 0;
+  for (let i = 0; i < particles.count; i++) {
+    if (states[i] !== PARTICLE_ACTIVE) {
+      continue;
     }
 
-    if (
-      particles.settled[i] <
-      SETTLE_TIME
-    ) {
+    const p = i * 3;
+
+    const speed = Math.hypot(
+      velocities[p],
+      velocities[p + 1],
+      velocities[p + 2]
+    );
+
+    const moved = Math.hypot(
+      positions[p] - anchors[p],
+      positions[p + 1] - anchors[p + 1],
+      positions[p + 2] - anchors[p + 2]
+    );
+
+    // Jitter around the same spot counts neither as travel nor as motion.
+    if (moved > settleDistance) {
+      distances[i] += moved;
+      settled[i] = 0;
+      anchors[p] = positions[p];
+      anchors[p + 1] = positions[p + 1];
+      anchors[p + 2] = positions[p + 2];
+    } else if (speed < SETTLE_MAX_SPEED) {
+      settled[i] += dt;
+    } else {
+      settled[i] = 0;
+    }
+
+    if (settled[i] < SETTLE_TIME) {
       allSettled = false;
     }
   }
 
   simulationTime += dt;
 
-  if (
-    simulationTime > 0.7 &&
-    allSettled
-  ) {
-    params.running = false;
-    ui.playButton.textContent = "PLAY";
-    setStatus("FINISHED");
+  if (simulationTime > 0.7 && allSettled) {
+    finishSimulation();
   }
 }
 
@@ -4523,7 +4354,7 @@ function captureSimulationFrame(
   if (
     !force &&
     cacheAccumulator <
-      SIM_CACHE_INTERVAL
+      historyInterval
   ) {
     return;
   }
@@ -4552,160 +4383,94 @@ function captureSimulationFrame(
     );
   }
 
-  const frame = {
-    simulationTime,
+  /*
+    When the history is full, every second frame is dropped and the interval
+    doubles. The slider then still covers the whole run.
+  */
+  if (simulationCache.length >= SIM_CACHE_MAX_FRAMES) {
+    simulationCache = simulationCache.filter(
+      (frame, index) => index % 2 === 0
+    );
 
-    simulationAccumulator,
-
-    terrainEvolutionTime:
-      terrainState.evolutionTime,
-
-    positions:
-      new Float32Array(
-        particles.positions
-      ),
-
-    velocities:
-      new Float32Array(
-        particles.velocities
-      ),
-
-    lastPositions:
-      new Float32Array(
-        particles.lastPositions
-      ),
-
-    distances:
-      new Float32Array(
-        particles.distances
-      ),
-
-    settled:
-      new Float32Array(
-        particles.settled
-      ),
-
-    remaining:
-      new Float32Array(
-        particles.remaining
-      ),
-
-    heights:
-      new Float32Array(
-        terrainState.heights
-      ),
-
-    pending:
-      new Float32Array(
-        terrainState.pending
-      ),
-
-    touched:
-      Array.from(
-        terrainState.touched
-      )
-  };
-
-  simulationCache.push(frame);
-
-  while (
-    simulationCache.length >
-    SIM_CACHE_MAX_FRAMES
-  ) {
-    simulationCache.shift();
+    historyInterval *= 2;
   }
 
-  cacheCursor =
-    simulationCache.length - 1;
+  // Terrain is stored as changed nodes only.
+  const changedNodes = Uint32Array.from(terrainState.changed);
+  const touchedNodes = Uint32Array.from(terrainState.touched);
+
+  simulationCache.push({
+    simulationTime,
+    simulationAccumulator,
+    terrainEvolutionTime: terrainState.evolutionTime,
+
+    positions: particles.positions.slice(),
+    velocities: particles.velocities.slice(),
+    anchors: particles.anchors.slice(),
+    distances: particles.distances.slice(),
+    settled: particles.settled.slice(),
+    volumes: particles.volumes.slice(),
+    states: Uint8Array.from(particles.states),
+
+    changedNodes,
+    changedHeights: Float32Array.from(
+      changedNodes,
+      (node) => terrainState.heights[node]
+    ),
+
+    touchedNodes,
+    pending: Float32Array.from(
+      touchedNodes,
+      (node) => terrainState.pending[node]
+    ),
+
+    sediment: { ...sediment }
+  });
+
+  cacheCursor = simulationCache.length - 1;
 
   updateSimCacheSlider();
 }
 
 
 function applyCachedFrame(index) {
-  if (
-    index < 0 ||
-    index >= simulationCache.length
-  ) {
+  const frame = simulationCache[index];
+
+  if (!frame || !particles || !terrainState) {
     return;
   }
 
-  const frame =
-    simulationCache[index];
+  simulationTime = frame.simulationTime;
+  simulationAccumulator = frame.simulationAccumulator;
 
-  simulationTime =
-    frame.simulationTime;
-
-  simulationAccumulator =
-    frame.simulationAccumulator;
-
-  if (
-    particles &&
-    frame.positions
-  ) {
-    particles.positions.set(
-      frame.positions
-    );
-
-    particles.velocities.set(
-      frame.velocities
-    );
-
-    particles.lastPositions.set(
-      frame.lastPositions
-    );
-
-    particles.distances.set(
-      frame.distances
-    );
-
-    particles.settled.set(
-      frame.settled
-    );
-
-    particles.remaining.set(
-      frame.remaining
-    );
+  for (const key of [
+    "positions",
+    "velocities",
+    "anchors",
+    "distances",
+    "settled",
+    "volumes",
+    "states"
+  ]) {
+    particles[key].set(frame[key]);
   }
 
-  if (
-    terrainState &&
-    frame.heights
-  ) {
-    terrainState.heights.set(
-      frame.heights
-    );
+  terrainState.pending.fill(0);
+  terrainState.touched = new Set(frame.touchedNodes);
+  terrainState.evolutionTime = frame.terrainEvolutionTime;
 
-    terrainState.pending.set(
-      frame.pending
-    );
+  frame.touchedNodes.forEach((node, i) => {
+    terrainState.pending[node] = frame.pending[i];
+  });
 
-    terrainState.touched =
-      new Set(
-        frame.touched
-      );
+  setChangedHeights(frame.changedNodes, frame.changedHeights);
 
-    terrainState.evolutionTime =
-      frame.terrainEvolutionTime;
-
-    refreshTerrainGeometry();
-  }
+  Object.assign(sediment, frame.sediment);
 
   cacheCursor = index;
 
-  if (particleGeometry) {
-    const positionAttribute =
-      particleGeometry.getAttribute(
-        "position"
-      );
-
-    if (positionAttribute) {
-      positionAttribute.needsUpdate =
-        true;
-    }
-  }
-
   updateParticleColours();
+  updateSedimentReadout();
   updateSimCacheSlider();
 }
 
@@ -4720,19 +4485,17 @@ function resetSimulation() {
 
   cacheCursor = -1;
   cacheAccumulator = 0;
+  historyInterval = SIM_CACHE_INTERVAL;
   cachePlaybackAccumulator = 0;
   playbackMode = "live";
 
   if (terrainState) {
-    terrainState.heights.set(
-      terrainState.originalHeights
-    );
 
     terrainState.pending.fill(0);
     terrainState.touched.clear();
     terrainState.evolutionTime = 0;
 
-    refreshTerrainGeometry();
+    setChangedHeights([], []);
   }
 
   generateParticles();
@@ -4829,10 +4592,10 @@ function advanceCachedPlayback(realDelta) {
 
   while (
     cachePlaybackAccumulator >=
-    SIM_CACHE_INTERVAL
+    historyInterval
   ) {
     cachePlaybackAccumulator -=
-      SIM_CACHE_INTERVAL;
+      historyInterval;
 
     if (
       playbackMode === "forward"
@@ -4906,19 +4669,8 @@ function animateSimulation(realDelta) {
     steps++;
   }
 
-  if (particleGeometry) {
-    const positionAttribute =
-      particleGeometry.getAttribute(
-        "position"
-      );
-
-    if (positionAttribute) {
-      positionAttribute.needsUpdate =
-        true;
-    }
-  }
-
   updateParticleColours();
+  updateSedimentReadout();
 }
 
 
@@ -4981,6 +4733,8 @@ function beginSourcePolygonDrawing() {
   if (params.running) {
     return;
   }
+
+  cancelCropDrawing();
 
   sourceDrawing = true;
   sourceDraftPoints = [];
@@ -5084,6 +4838,129 @@ function clearSourcePolygon() {
 }
 
 
+function updateCropOutline(corner) {
+  if (cropOutline) {
+    sourceGroup.remove(cropOutline);
+    cropOutline.geometry.dispose();
+    cropOutline.material.dispose();
+    cropOutline = null;
+  }
+
+  if (!cropStart || !corner) {
+    return;
+  }
+
+  // Follow the terrain along the four sides.
+  const corners = [
+    [cropStart.x, cropStart.y],
+    [corner.x, cropStart.y],
+    [corner.x, corner.y],
+    [cropStart.x, corner.y]
+  ];
+
+  const lift = Math.max(terrainState.sizeX, terrainState.sizeZ) * 0.002;
+  const points = [];
+
+  for (let side = 0; side < 4; side++) {
+    const [ax, az] = corners[side];
+    const [bx, bz] = corners[(side + 1) % 4];
+
+    for (let i = 0; i < 40; i++) {
+      const x = ax + ((bx - ax) * i) / 40;
+      const z = az + ((bz - az) * i) / 40;
+
+      points.push(
+        new THREE.Vector3(x, terrainHeightAt(x, z) + lift, z)
+      );
+    }
+  }
+
+  cropOutline = new THREE.LineLoop(
+    new THREE.BufferGeometry().setFromPoints(points),
+    new THREE.LineBasicMaterial({ color: 0xffff00 })
+  );
+
+  sourceGroup.add(cropOutline);
+}
+
+
+function beginCropDrawing() {
+  if (params.running) {
+    setStatus("PAUSE BEFORE CROPPING");
+    return;
+  }
+
+  if (!terrainModel) {
+    setStatus("LOAD A TERRAIN TO CROP");
+    return;
+  }
+
+  if (sourceDrawing) {
+    cancelSourcePolygonDrawing();
+  }
+
+  cropDrawing = true;
+  cropStart = null;
+  sourceGroup.visible = true;
+
+  updateSourceDrawingHint();
+  setStatus("DRAW CROP AREA");
+}
+
+
+function cancelCropDrawing() {
+  if (!cropDrawing) {
+    return;
+  }
+
+  cropDrawing = false;
+  cropStart = null;
+
+  updateCropOutline(null);
+  updateSourceDrawingHint();
+  setStatus("PAUSED");
+}
+
+
+function finishCropDrawing(corner) {
+  const { sizeX, sizeZ } = terrainState;
+
+  if (
+    Math.abs(corner.x - cropStart.x) < sizeX * 0.02 ||
+    Math.abs(corner.y - cropStart.y) < sizeZ * 0.02
+  ) {
+    setStatus("CROP AREA TOO SMALL");
+    return;
+  }
+
+  const area = terrainModel.crop || terrainModel.bounds;
+  const toX = (x) =>
+    area.minX + (x / sizeX + 0.5) * (area.maxX - area.minX);
+  const toZ = (z) =>
+    area.minZ + (z / sizeZ + 0.5) * (area.maxZ - area.minZ);
+
+  const crop = {
+    minX: toX(Math.min(cropStart.x, corner.x)),
+    maxX: toX(Math.max(cropStart.x, corner.x)),
+    minZ: toZ(Math.min(cropStart.y, corner.y)),
+    maxZ: toZ(Math.max(cropStart.y, corner.y))
+  };
+
+  cancelCropDrawing();
+  setCrop(crop, "TERRAIN CROPPED");
+}
+
+
+function setCrop(crop, status) {
+  terrainModel.crop = crop;
+
+  modelToTerrain();
+  placeSourceOnSlope();
+  resetSimulation();
+  setStatus(status);
+}
+
+
 function terrainPointFromPointer(event) {
   const rectangle =
     renderer.domElement
@@ -5154,6 +5031,16 @@ renderer.domElement.addEventListener(
 
     event.preventDefault();
 
+    if (cropDrawing) {
+      if (cropStart) {
+        finishCropDrawing(point);
+      } else {
+        cropStart = point.clone();
+      }
+
+      return;
+    }
+
     if (sourceDrawing) {
       sourceDraftPoints.push(
         point.clone()
@@ -5182,6 +5069,20 @@ renderer.domElement.addEventListener(
 
 
 renderer.domElement.addEventListener(
+  "pointermove",
+  (event) => {
+    if (cropDrawing && cropStart) {
+      const point = terrainPointFromPointer(event);
+
+      if (point) {
+        updateCropOutline(point);
+      }
+    }
+  }
+);
+
+
+renderer.domElement.addEventListener(
   "dblclick",
   (event) => {
     if (!sourceDrawing) {
@@ -5198,6 +5099,10 @@ renderer.domElement.addEventListener(
 window.addEventListener(
   "keydown",
   (event) => {
+    if (event.key === "Escape") {
+      cancelCropDrawing();
+    }
+
     if (
       event.key === "Escape" &&
       sourceDrawing
@@ -5212,365 +5117,408 @@ window.addEventListener(
 /* Imported terrain                                                           */
 /* -------------------------------------------------------------------------- */
 
-function extractObjectPoints(object) {
-  const points = [];
+function modelFromObject(object) {
+  const parts = [];
+  let length = 0;
 
   object.updateMatrixWorld(true);
 
-  object.traverse(
-    (child) => {
-      if (
-        !child.isMesh ||
-        !child.geometry
-      ) {
-        return;
-      }
-
-      const position =
-        child.geometry
-          .getAttribute(
-            "position"
-          );
-
-      if (!position) {
-        return;
-      }
-
-      const point =
-        new THREE.Vector3();
-
-      for (
-        let i = 0;
-        i < position.count;
-        i++
-      ) {
-        point.fromBufferAttribute(
-          position,
-          i
-        );
-
-        point.applyMatrix4(
-          child.matrixWorld
-        );
-
-        points.push(
-          point.clone()
-        );
-      }
+  object.traverse((child) => {
+    if (!child.isMesh || !child.geometry) {
+      return;
     }
-  );
 
-  return points;
+    const geometry = child.geometry.index
+      ? child.geometry.toNonIndexed()
+      : child.geometry.clone();
+
+    geometry.applyMatrix4(child.matrixWorld);
+
+    const array = geometry.getAttribute("position").array;
+
+    parts.push(array);
+    length += array.length;
+  });
+
+  const positions = new Float32Array(length);
+  let offset = 0;
+
+  for (const part of parts) {
+    positions.set(part, offset);
+    offset += part.length;
+  }
+
+  return { positions, index: null, isCloud: false };
 }
 
 
-function importedPointsToTerrain(points) {
-  if (
-    !points ||
-    points.length < 3
-  ) {
-    createProceduralTerrain();
+function modelFromGeometry(geometry, isCloud = false) {
+  return {
+    positions: geometry.getAttribute("position").array,
+    index: geometry.index ? geometry.index.array : null,
+    isCloud
+  };
+}
+
+
+// Height grid: 16-bit values, rows from south to north.
+function modelFromGrid(header, values) {
+  const { columns, rows, cell, x0, y0, z0, zStep } = header;
+  const positions = new Float32Array(columns * rows * 3);
+  const index = new Uint32Array((columns - 1) * (rows - 1) * 6);
+
+  let p = 0;
+  let t = 0;
+
+  for (let row = 0; row < rows; row++) {
+    for (let column = 0; column < columns; column++) {
+      const node = row * columns + column;
+
+      positions[p++] = x0 + column * cell;
+      positions[p++] = y0 + row * cell;
+      positions[p++] = z0 + values[node] * zStep;
+
+      if (row < rows - 1 && column < columns - 1) {
+        index[t++] = node;
+        index[t++] = node + 1;
+        index[t++] = node + columns;
+        index[t++] = node + 1;
+        index[t++] = node + columns + 1;
+        index[t++] = node + columns;
+      }
+    }
+  }
+
+  return { positions, index, isCloud: false };
+}
+
+
+// Rotates the model into the Y-up coordinates of the app.
+function rotateModel(model) {
+  const key = [
+    params.rotationX,
+    params.rotationY,
+    params.rotationZ
+  ].join();
+
+  if (model.rotationKey === key) {
     return;
   }
 
-  const rotation =
+  const e = new THREE.Matrix4().makeRotationFromEuler(
     new THREE.Euler(
-      THREE.MathUtils.degToRad(
-        -90 +
-        params.rotationX
-      ),
-
-      THREE.MathUtils.degToRad(
-        params.rotationY
-      ),
-
-      THREE.MathUtils.degToRad(
-        params.rotationZ
-      ),
-
+      THREE.MathUtils.degToRad(-90 + params.rotationX),
+      THREE.MathUtils.degToRad(params.rotationY),
+      THREE.MathUtils.degToRad(params.rotationZ),
       "XYZ"
-    );
+    )
+  ).elements;
 
-  const transformed =
-    points.map(
-      (point) =>
-        point
-          .clone()
-          .applyEuler(
-            rotation
-          )
-    );
+  const { positions } = model;
+  const rotated = model.rotated || new Float32Array(positions.length);
 
-  const bounds =
-    new THREE.Box3()
-      .setFromPoints(
-        transformed
-      );
+  const bounds = {
+    minX: Infinity,
+    maxX: -Infinity,
+    minZ: Infinity,
+    maxZ: -Infinity
+  };
 
-  const rawSize =
-    bounds.getSize(
-      new THREE.Vector3()
-    );
+  for (let p = 0; p < positions.length; p += 3) {
+    const x = positions[p];
+    const y = positions[p + 1];
+    const z = positions[p + 2];
 
-  const rawSizeX =
-    Math.max(
-      rawSize.x,
-      0.000001
-    );
+    const rx = e[0] * x + e[4] * y + e[8] * z;
+    const rz = e[2] * x + e[6] * y + e[10] * z;
 
-  const rawSizeZ =
-    Math.max(
-      rawSize.z,
-      0.000001
-    );
+    rotated[p] = rx;
+    rotated[p + 1] = e[1] * x + e[5] * y + e[9] * z;
+    rotated[p + 2] = rz;
 
-  const rawLongestSide =
-    Math.max(
-      rawSizeX,
-      rawSizeZ
-    );
-
-  const targetLongestSide =
-    TERRAIN_SIZE *
-    params.modelScale;
-
-  const uniformModelScale =
-    targetLongestSide /
-    rawLongestSide;
-
-  const sizeX =
-    rawSizeX *
-    uniformModelScale;
-
-  const sizeZ =
-    rawSizeZ *
-    uniformModelScale *
-    params.depthScale;
-
-  const verticalScale =
-    uniformModelScale *
-    params.verticalExaggeration;
-
-  const resolution =
-    Math.round(
-      clamp(
-        params.terrainResolution,
-        64,
-        384
-      )
-    );
-
-  const heights =
-    new Float32Array(
-      resolution *
-      resolution
-    );
-
-  heights.fill(-Infinity);
-
-  for (
-    const point of transformed
-  ) {
-    const normalizedX =
-      clamp(
-        (
-          point.x -
-          bounds.min.x
-        ) /
-        rawSizeX,
-        0,
-        1
-      );
-
-    const normalizedZ =
-      clamp(
-        (
-          point.z -
-          bounds.min.z
-        ) /
-        rawSizeZ,
-        0,
-        1
-      );
-
-    const gridX =
-      Math.round(
-        normalizedX *
-        (resolution - 1)
-      );
-
-    const gridZ =
-      Math.round(
-        normalizedZ *
-        (resolution - 1)
-      );
-
-    const index =
-      gridZ *
-      resolution +
-      gridX;
-
-    heights[index] =
-      Math.max(
-        heights[index],
-        point.y
-      );
+    if (rx < bounds.minX) bounds.minX = rx;
+    if (rx > bounds.maxX) bounds.maxX = rx;
+    if (rz < bounds.minZ) bounds.minZ = rz;
+    if (rz > bounds.maxZ) bounds.maxZ = rz;
   }
 
-  let lowest =
-    Infinity;
+  model.rotated = rotated;
+  model.rotation = e;
+  model.bounds = bounds;
+  model.rotationKey = key;
+  model.crop = null;
+}
 
-  for (
-    const height of heights
-  ) {
-    if (
-      Number.isFinite(height)
-    ) {
-      lowest =
-        Math.min(
-          lowest,
-          height
-        );
+
+/*
+  Samples the model at the grid nodes. Triangles are interpolated, so large
+  faces and small crops give a continuous surface. The highest surface wins
+  where faces overlap. Nodes without data stay NaN.
+*/
+function sampleModel(model, area, resolution) {
+  const { rotated, index } = model;
+  const heights = new Float32Array(resolution * resolution).fill(NaN);
+  const last = resolution - 1;
+  const scaleX = last / (area.maxX - area.minX);
+  const scaleZ = last / (area.maxZ - area.minZ);
+
+  if (model.isCloud) {
+    const counts = new Uint32Array(heights.length);
+
+    for (let p = 0; p < rotated.length; p += 3) {
+      const x = Math.round((rotated[p] - area.minX) * scaleX);
+      const z = Math.round((rotated[p + 2] - area.minZ) * scaleZ);
+
+      if (x < 0 || x > last || z < 0 || z > last) {
+        continue;
+      }
+
+      const node = z * resolution + x;
+      const count = ++counts[node];
+
+      heights[node] = count === 1
+        ? rotated[p + 1]
+        : heights[node] + (rotated[p + 1] - heights[node]) / count;
     }
+
+    return heights;
   }
 
-  if (
-    !Number.isFinite(lowest)
-  ) {
-    lowest =
-      bounds.min.y;
-  }
+  const tolerance = 0.0005;
+  const corners = index ? index.length : rotated.length / 3;
 
-  for (
-    let pass = 0;
-    pass < 12;
-    pass++
-  ) {
-    let filledAny = false;
+  for (let t = 0; t + 2 < corners; t += 3) {
+    const a = (index ? index[t] : t) * 3;
+    const b = (index ? index[t + 1] : t + 1) * 3;
+    const c = (index ? index[t + 2] : t + 2) * 3;
 
-    for (
-      let z = 0;
-      z < resolution;
-      z++
-    ) {
-      for (
-        let x = 0;
-        x < resolution;
-        x++
-      ) {
-        const index =
-          z *
-          resolution +
-          x;
+    const ax = (rotated[a] - area.minX) * scaleX;
+    const bx = (rotated[b] - area.minX) * scaleX;
+    const cx = (rotated[c] - area.minX) * scaleX;
 
-        if (
-          Number.isFinite(
-            heights[index]
-          )
-        ) {
+    const x0 = Math.max(0, Math.ceil(Math.min(ax, bx, cx) - tolerance));
+    const x1 = Math.min(last, Math.floor(Math.max(ax, bx, cx) + tolerance));
+
+    if (x0 > x1) {
+      continue;
+    }
+
+    const az = (rotated[a + 2] - area.minZ) * scaleZ;
+    const bz = (rotated[b + 2] - area.minZ) * scaleZ;
+    const cz = (rotated[c + 2] - area.minZ) * scaleZ;
+
+    const z0 = Math.max(0, Math.ceil(Math.min(az, bz, cz) - tolerance));
+    const z1 = Math.min(last, Math.floor(Math.max(az, bz, cz) + tolerance));
+
+    if (z0 > z1) {
+      continue;
+    }
+
+    const determinant =
+      (bz - cz) * (ax - cx) + (cx - bx) * (az - cz);
+
+    if (Math.abs(determinant) < 1e-9) {
+      continue;
+    }
+
+    for (let z = z0; z <= z1; z++) {
+      for (let x = x0; x <= x1; x++) {
+        const wa =
+          ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / determinant;
+        const wb =
+          ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / determinant;
+        const wc = 1 - wa - wb;
+
+        if (wa < -tolerance || wb < -tolerance || wc < -tolerance) {
           continue;
         }
 
-        let total = 0;
-        let count = 0;
+        const height =
+          wa * rotated[a + 1] +
+          wb * rotated[b + 1] +
+          wc * rotated[c + 1];
 
-        for (
-          let dz = -1;
-          dz <= 1;
-          dz++
-        ) {
-          for (
-            let dx = -1;
-            dx <= 1;
-            dx++
-          ) {
-            if (
-              dx === 0 &&
-              dz === 0
-            ) {
-              continue;
-            }
+        const node = z * resolution + x;
 
-            const neighbourX =
-              x + dx;
-
-            const neighbourZ =
-              z + dz;
-
-            if (
-              neighbourX < 0 ||
-              neighbourX >= resolution ||
-              neighbourZ < 0 ||
-              neighbourZ >= resolution
-            ) {
-              continue;
-            }
-
-            const neighbourIndex =
-              neighbourZ *
-              resolution +
-              neighbourX;
-
-            const neighbourHeight =
-              heights[
-                neighbourIndex
-              ];
-
-            if (
-              Number.isFinite(
-                neighbourHeight
-              )
-            ) {
-              total +=
-                neighbourHeight;
-
-              count++;
-            }
-          }
-        }
-
-        if (count > 0) {
-          heights[index] =
-            total / count;
-
-          filledAny = true;
+        if (!(heights[node] >= height)) {
+          heights[node] = height;
         }
       }
     }
+  }
 
-    if (!filledAny) {
+  return heights;
+}
+
+
+// Closes small gaps from their neighbours; larger ones become the low point.
+function fillGaps(heights, resolution, lowest) {
+  let gaps = [];
+
+  heights.forEach((height, node) => {
+    if (Number.isNaN(height)) {
+      gaps.push(node);
+    }
+  });
+
+  for (let pass = 0; pass < 12 && gaps.length > 0; pass++) {
+    const filled = [];
+
+    for (const node of gaps) {
+      const x = node % resolution;
+      const z = (node - x) / resolution;
+      let total = 0;
+      let count = 0;
+
+      for (let nz = Math.max(z - 1, 0); nz <= Math.min(z + 1, resolution - 1); nz++) {
+        for (let nx = Math.max(x - 1, 0); nx <= Math.min(x + 1, resolution - 1); nx++) {
+          const height = heights[nz * resolution + nx];
+
+          if (!Number.isNaN(height)) {
+            total += height;
+            count++;
+          }
+        }
+      }
+
+      if (count > 0) {
+        filled.push([node, total / count]);
+      }
+    }
+
+    if (filled.length === 0) {
       break;
+    }
+
+    for (const [node, height] of filled) {
+      heights[node] = height;
+    }
+
+    gaps = gaps.filter((node) => Number.isNaN(heights[node]));
+  }
+
+  for (const node of gaps) {
+    heights[node] = lowest;
+  }
+}
+
+
+function modelToTerrain() {
+  const model = terrainModel;
+
+  rotateModel(model);
+
+  const { bounds } = model;
+  const area = model.crop || bounds;
+  const width = area.maxX - area.minX;
+  const depth = area.maxZ - area.minZ;
+
+  if (!(width > 0 && depth > 0)) {
+    throw new Error("The model has no horizontal extent");
+  }
+
+  const unitScale = params.importUnits === "fit"
+    ? TERRAIN_SIZE /
+      Math.max(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ)
+    : IMPORT_UNIT_SCALE[params.importUnits];
+
+  const scaleX = unitScale * params.modelScale;
+  const scaleY = scaleX * params.verticalExaggeration;
+  const scaleZ = scaleX * params.depthScale;
+
+  const resolution = requestedResolution();
+  const heights = sampleModel(model, area, resolution);
+
+  let lowest = Infinity;
+
+  for (const height of heights) {
+    if (height < lowest) {
+      lowest = height;
     }
   }
 
-  for (
-    let i = 0;
-    i < heights.length;
-    i++
-  ) {
-    if (
-      !Number.isFinite(
-        heights[i]
-      )
-    ) {
-      heights[i] =
-        lowest;
-    }
+  if (lowest === Infinity) {
+    throw new Error("The model has no surface in this area");
+  }
 
-    heights[i] =
-      (
-        heights[i] -
-        lowest
-      ) *
-      verticalScale;
+  fillGaps(heights, resolution, lowest);
+
+  for (let i = 0; i < heights.length; i++) {
+    heights[i] = (heights[i] - lowest) * scaleY;
+  }
+
+  const e = model.rotation.slice();
+
+  function toFile(x, y, z, target) {
+    const mx = area.minX + width * 0.5 + x / scaleX;
+    const my = lowest + y / scaleY;
+    const mz = area.minZ + depth * 0.5 + z / scaleZ;
+
+    // The inverse of a rotation is its transpose.
+    target[0] = e[0] * mx + e[1] * my + e[2] * mz;
+    target[1] = e[4] * mx + e[5] * my + e[6] * mz;
+    target[2] = e[8] * mx + e[9] * my + e[10] * mz;
   }
 
   createTerrain(
     heights,
     resolution,
-    sizeX,
-    sizeZ,
-    "imported"
+    width * scaleX,
+    depth * scaleZ,
+    "imported",
+    toFile
+  );
+}
+
+
+function applyModelRotation() {
+  if (!terrainModel || params.running) {
+    return;
+  }
+
+  modelToTerrain();
+  placeSourceOnSlope();
+  resetSimulation();
+}
+
+
+function useTerrainModel(model, status) {
+  const previous = terrainModel;
+
+  cancelCropDrawing();
+
+  if (sourceDrawing) {
+    cancelSourcePolygonDrawing();
+  }
+
+  if (params.terrainResolution < IMPORT_TERRAIN_RESOLUTION) {
+    params.terrainResolution = IMPORT_TERRAIN_RESOLUTION;
+
+    setPair(
+      ui.terrainResolution,
+      ui.terrainResolutionNumber,
+      params.terrainResolution
+    );
+  }
+
+  terrainModel = model;
+
+  try {
+    modelToTerrain();
+  } catch (error) {
+    terrainModel = previous;
+    throw error;
+  }
+
+  placeSourceOnSlope();
+  resetSimulation();
+
+  const longestSide = Math.max(terrainState.sizeX, terrainState.sizeZ);
+
+  setStatus(
+    longestSide < 50
+      ? `ONLY ${formatNumber(longestSide)} m WIDE · CHECK IMPORT UNITS`
+      : status
   );
 }
 
@@ -5581,200 +5529,179 @@ async function loadTerrainFile(file) {
   }
 
   try {
-    const extension =
-      file.name
-        .split(".")
-        .pop()
-        .toLowerCase();
+    const extension = file.name.split(".").pop().toLowerCase();
+    let model;
 
-    let points = [];
+    if (extension === "obj") {
+      model = modelFromObject(new OBJLoader().parse(await file.text()));
+    } else if (extension === "ply") {
+      const geometry = new PLYLoader().parse(await file.arrayBuffer());
 
-    if (
-      extension === "obj"
-    ) {
-      const object =
-        new OBJLoader()
-          .parse(
-            await file.text()
-          );
-
-      points =
-        extractObjectPoints(
-          object
-        );
+      model = modelFromGeometry(geometry, !geometry.index);
     } else {
-      const buffer =
-        await file.arrayBuffer();
-
-      const geometry =
-        extension === "ply"
-          ? new PLYLoader().parse(buffer)
-          : new STLLoader().parse(buffer);
-
-      const object =
-        new THREE.Mesh(
-          geometry,
-          new THREE.MeshBasicMaterial()
-        );
-
-      points =
-        extractObjectPoints(
-          object
-        );
-
-      geometry.dispose();
-      object.material.dispose();
+      model = modelFromGeometry(
+        new STLLoader().parse(await file.arrayBuffer())
+      );
     }
 
-    importedRawPoints = points;
-
-    importedPointsToTerrain(
-      points
-    );
-
-    resetSimulation();
-
-    setStatus(
-      `IMPORTED ${extension.toUpperCase()}`
-    );
+    useTerrainModel(model, `IMPORTED ${extension.toUpperCase()}`);
   } catch (error) {
     console.error(error);
-    setStatus(
-      "MODEL IMPORT FAILED"
+    setStatus("MODEL IMPORT FAILED");
+  }
+}
+
+
+async function fetchFile(url) {
+  const response = await fetch(url);
+
+  if (!response.ok) {
+    throw new Error(`Could not load ${url}`);
+  }
+
+  return response;
+}
+
+
+async function loadExampleModel() {
+  try {
+    const header = await (await fetchFile(EXAMPLE_GRID_URL)).json();
+    const url = new URL(
+      header.file,
+      new URL(EXAMPLE_GRID_URL, window.location.href)
     );
+    const buffer = await (await fetchFile(url)).arrayBuffer();
+
+    return modelFromGrid(header, new Uint16Array(buffer));
+  } catch (error) {
+    // Fall back to the original STL.
+    console.warn(error);
+
+    const buffer = await (
+      await fetchFile(EXAMPLE_TERRAIN_URL)
+    ).arrayBuffer();
+
+    return modelFromGeometry(new STLLoader().parse(buffer));
   }
 }
 
 
 async function loadExampleTerrain() {
   try {
-    setStatus(
-      "LOADING EXAMPLE TERRAIN"
-    );
+    setStatus("LOADING KANDERSTEG");
 
-    const response =
-      await fetch(
-        EXAMPLE_TERRAIN_URL
-      );
+    const model = await loadExampleModel();
 
-    if (!response.ok) {
-      throw new Error(
-        "Could not load example terrain"
-      );
-    }
+    // The example is in metres.
+    params.importUnits = "m";
+    ui.importUnits.value = "m";
 
-    const buffer =
-      await response.arrayBuffer();
-
-    const geometry =
-      new STLLoader().parse(buffer);
-
-    const object =
-      new THREE.Mesh(
-        geometry,
-        new THREE.MeshBasicMaterial()
-      );
-
-    importedRawPoints =
-      extractObjectPoints(
-        object
-      );
-
-    geometry.dispose();
-    object.material.dispose();
-
-    importedPointsToTerrain(
-      importedRawPoints
-    );
-
-    resetSimulation();
-
-    setStatus(
-      "EXAMPLE TERRAIN LOADED"
-    );
+    useTerrainModel(model, "KANDERSTEG LOADED");
   } catch (error) {
     console.error(error);
-
-    setStatus(
-      "EXAMPLE TERRAIN FAILED"
-    );
+    setStatus("EXAMPLE TERRAIN FAILED");
   }
 }
 
 
-function downloadTerrainAsSTL(
-  mesh,
-  filename,
-  statusMessage
-) {
-  if (!mesh) {
-    setStatus(
-      "NO TERRAIN AVAILABLE"
-    );
+/*
+  Binary STL, Z-up. Imported terrain is written in the coordinates of its
+  original file, without scale factors, so it lines up with the source model.
+*/
+function terrainToSTL(heights) {
+  const { resolution, sizeX, sizeZ, toFile } = terrainState;
+  const triangles = (resolution - 1) * (resolution - 1) * 2;
+  const buffer = new ArrayBuffer(84 + triangles * 50);
+  const view = new DataView(buffer);
+  const vertices = new Float32Array(heights.length * 3);
+  const target = [0, 0, 0];
 
-    return;
+  for (let z = 0; z < resolution; z++) {
+    for (let x = 0; x < resolution; x++) {
+      const node = z * resolution + x;
+
+      toFile(
+        (x / (resolution - 1) - 0.5) * sizeX,
+        heights[node],
+        (z / (resolution - 1) - 0.5) * sizeZ,
+        target
+      );
+
+      vertices.set(target, node * 3);
+    }
   }
 
+  const index = terrainMesh.geometry.index.array;
+  let offset = 84;
+
+  view.setUint32(80, triangles, true);
+
+  for (let t = 0; t < index.length; t += 3) {
+    const a = index[t] * 3;
+    const b = index[t + 1] * 3;
+    const c = index[t + 2] * 3;
+
+    const ux = vertices[b] - vertices[a];
+    const uy = vertices[b + 1] - vertices[a + 1];
+    const uz = vertices[b + 2] - vertices[a + 2];
+    const vx = vertices[c] - vertices[a];
+    const vy = vertices[c + 1] - vertices[a + 1];
+    const vz = vertices[c + 2] - vertices[a + 2];
+
+    const nx = uy * vz - uz * vy;
+    const ny = uz * vx - ux * vz;
+    const nz = ux * vy - uy * vx;
+    const length = Math.hypot(nx, ny, nz) || 1;
+
+    view.setFloat32(offset, nx / length, true);
+    view.setFloat32(offset + 4, ny / length, true);
+    view.setFloat32(offset + 8, nz / length, true);
+    offset += 12;
+
+    for (const corner of [a, b, c]) {
+      view.setFloat32(offset, vertices[corner], true);
+      view.setFloat32(offset + 4, vertices[corner + 1], true);
+      view.setFloat32(offset + 8, vertices[corner + 2], true);
+      offset += 12;
+    }
+
+    offset += 2;
+  }
+
+  return buffer;
+}
+
+
+function downloadTerrain(heights, filename, statusMessage) {
   try {
-    mesh.updateMatrixWorld(true);
+    const blob = new Blob(
+      [terrainToSTL(heights)],
+      { type: "model/stl" }
+    );
 
-    const exporter =
-      new STLExporter();
-
-    const result =
-      exporter.parse(
-        mesh,
-        {
-          binary: true
-        }
-      );
-
-    const blob =
-      new Blob(
-        [result],
-        {
-          type: "model/stl"
-        }
-      );
-
-    const url =
-      URL.createObjectURL(blob);
-
-    const link =
-      document.createElement("a");
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
 
     link.href = url;
     link.download = filename;
 
     document.body.appendChild(link);
-
     link.click();
     link.remove();
 
-    window.setTimeout(
-      () => {
-        URL.revokeObjectURL(url);
-      },
-      1000
-    );
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 
     setStatus(statusMessage);
   } catch (error) {
-    console.error(
-      "Terrain export failed:",
-      error
-    );
-
-    setStatus(
-      "TERRAIN EXPORT FAILED"
-    );
+    console.error("Terrain export failed:", error);
+    setStatus("TERRAIN EXPORT FAILED");
   }
 }
 
 
 function exportOriginalTerrain() {
-  downloadTerrainAsSTL(
-    originalTerrainMesh,
+  downloadTerrain(
+    terrainState.originalHeights,
     "debris-flow-terrain-original.stl",
     "ORIGINAL TERRAIN EXPORTED"
   );
@@ -5782,8 +5709,8 @@ function exportOriginalTerrain() {
 
 
 function exportUpdatedTerrain() {
-  downloadTerrainAsSTL(
-    terrainMesh,
+  downloadTerrain(
+    terrainState.heights,
     "debris-flow-terrain-updated.stl",
     "UPDATED TERRAIN EXPORTED"
   );
@@ -5872,15 +5799,7 @@ bindRangeAndNumber(
   () => {},
   () => {
     if (!params.running) {
-      if (importedRawPoints) {
-        importedPointsToTerrain(
-          importedRawPoints
-        );
-      } else {
-        createProceduralTerrain();
-      }
-
-      resetSimulation();
+      rebuildTerrain();
     }
   }
 );
@@ -5892,15 +5811,7 @@ bindRangeAndNumber(
   () => {},
   () => {
     if (!params.running) {
-      if (importedRawPoints) {
-        importedPointsToTerrain(
-          importedRawPoints
-        );
-      } else {
-        createProceduralTerrain();
-      }
-
-      resetSimulation();
+      rebuildTerrain();
     }
   }
 );
@@ -5912,15 +5823,7 @@ bindRangeAndNumber(
   () => {},
   () => {
     if (!params.running) {
-      if (importedRawPoints) {
-        importedPointsToTerrain(
-          importedRawPoints
-        );
-      } else {
-        createProceduralTerrain();
-      }
-
-      resetSimulation();
+      rebuildTerrain();
     }
   }
 );
@@ -5932,15 +5835,7 @@ bindRangeAndNumber(
   () => {},
   () => {
     if (!params.running) {
-      if (importedRawPoints) {
-        importedPointsToTerrain(
-          importedRawPoints
-        );
-      } else {
-        createProceduralTerrain();
-      }
-
-      resetSimulation();
+      rebuildTerrain();
     }
   }
 );
@@ -5984,18 +5879,7 @@ bindRangeAndNumber(
   ui.rotationXNumber,
   "rotationX",
   () => {},
-  () => {
-    if (
-      importedRawPoints &&
-      !params.running
-    ) {
-      importedPointsToTerrain(
-        importedRawPoints
-      );
-
-      resetSimulation();
-    }
-  }
+  applyModelRotation
 );
 
 bindRangeAndNumber(
@@ -6003,18 +5887,7 @@ bindRangeAndNumber(
   ui.rotationYNumber,
   "rotationY",
   () => {},
-  () => {
-    if (
-      importedRawPoints &&
-      !params.running
-    ) {
-      importedPointsToTerrain(
-        importedRawPoints
-      );
-
-      resetSimulation();
-    }
-  }
+  applyModelRotation
 );
 
 bindRangeAndNumber(
@@ -6022,18 +5895,7 @@ bindRangeAndNumber(
   ui.rotationZNumber,
   "rotationZ",
   () => {},
-  () => {
-    if (
-      importedRawPoints &&
-      !params.running
-    ) {
-      importedPointsToTerrain(
-        importedRawPoints
-      );
-
-      resetSimulation();
-    }
-  }
+  applyModelRotation
 );
 
 
@@ -6113,6 +5975,8 @@ ui.colorMode.addEventListener(
     params.colorMode =
       ui.colorMode.value;
 
+    updateColorLegend();
+
     updateParticleColours();
   }
 );
@@ -6174,14 +6038,58 @@ ui.addButton.addEventListener(
 ui.terrainButton.addEventListener(
   "click",
   () => {
-    importedRawPoints = null;
+    terrainModel = null;
+    terrainSeed = 1 + Math.floor(Math.random() * 9999);
 
     createProceduralTerrain();
+    placeSourceOnSlope();
     resetSimulation();
 
-    setStatus(
-      "NEW ALPINE TERRAIN"
-    );
+    setStatus(`NEW TERRAIN #${terrainSeed}`);
+  }
+);
+
+
+ui.colorScaleMax.addEventListener(
+  "change",
+  () => {
+    const value = Number(ui.colorScaleMax.value);
+
+    if (value > 0) {
+      COLOR_SCALES[params.colorMode].max = value;
+    }
+
+    updateColorLegend();
+    updateParticleColours();
+  }
+);
+
+
+ui.importUnits.addEventListener(
+  "change",
+  () => {
+    params.importUnits = ui.importUnits.value;
+
+    if (terrainModel) {
+      rebuildTerrain();
+    }
+  }
+);
+
+
+ui.cropButton.addEventListener(
+  "click",
+  beginCropDrawing
+);
+
+
+ui.clearCropButton.addEventListener(
+  "click",
+  () => {
+    if (terrainModel && terrainModel.crop) {
+      cancelCropDrawing();
+      setCrop(null, "FULL TERRAIN");
+    }
   }
 );
 
@@ -6217,13 +6125,7 @@ ui.resetOrientationButton.addEventListener(
       0
     );
 
-    if (importedRawPoints) {
-      importedPointsToTerrain(
-        importedRawPoints
-      );
-
-      resetSimulation();
-    }
+    applyModelRotation();
   }
 );
 
@@ -6385,6 +6287,11 @@ function resize() {
     width / height;
 
   camera.updateProjectionMatrix();
+
+  if (particleMaterial) {
+    particleMaterial.uniforms.viewportHeight.value =
+      renderer.domElement.height;
+  }
 }
 
 

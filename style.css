@@ -671,3 +671,71 @@ input[type="checkbox"] {
   pointer-events: none;
   user-select: none;
 }
+
+
+#colorLegend {
+  position: absolute;
+  bottom: 16px;
+  left: 18px;
+  z-index: 10;
+
+  width: 190px;
+  padding: 9px 10px;
+
+  border: 1px solid var(--border-light);
+  background: rgba(5, 5, 5, 0.5);
+
+  color: #cccccc;
+
+  font-size: 8px;
+  font-weight: 750;
+  letter-spacing: 0.09em;
+
+  pointer-events: none;
+  user-select: none;
+}
+
+#colorLegendBar {
+  height: 7px;
+  margin: 7px 0 5px;
+}
+
+.color-legend-scale {
+  display: flex;
+  justify-content: space-between;
+}
+
+#colorLegendTitle,
+#colorScaleUnit {
+  white-space: nowrap;
+}
+
+.terrain-info {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.sediment {
+  grid-column: 1 / -1;
+  padding: 11px 10px 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.sediment dl {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 5px 10px;
+  margin: 9px 0 0;
+  color: var(--muted);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+}
+
+.sediment dd {
+  margin: 0;
+  color: #cccccc;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
