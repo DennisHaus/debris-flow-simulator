@@ -39,6 +39,16 @@
           CLICK TO ADD · DOUBLE-CLICK TO FINISH · ESC TO CANCEL
         </div>
 
+        <div id="colorLegend">
+          <div id="colorLegendTitle">VELOCITY (m/s)</div>
+          <div id="colorLegendBar"></div>
+          <div class="color-legend-scale">
+            <span>0</span>
+            <span id="colorLegendMid"></span>
+            <span id="colorLegendMax"></span>
+          </div>
+        </div>
+
 </section>
 
     <aside id="interface">
@@ -95,7 +105,7 @@
                   min="0"
                   max="1"
                   step="0.01"
-                  value="0.82"
+                  value="0.15"
                 >
               </div>
 
@@ -105,7 +115,7 @@
                 min="0"
                 max="1"
                 step="0.01"
-                value="0.82"
+                value="0.15"
                 title="Resistance between particles and the terrain surface."
               >
             </div>
@@ -404,6 +414,27 @@
                           <option value="distance">DISTANCE TRAVELED</option>
                           <option value="thickness">FLOW THICKNESS</option>
                         </select>
+                      </div>
+                    </div>
+
+
+                    <div class="control">
+                      <div class="label-row">
+                        <label
+                          for="colorScaleMax"
+                          title="Value shown in the brightest colour. It stays fixed during a run, so colours can be compared over time."
+                        >
+                          COLOR SCALE MAXIMUM <span id="colorScaleUnit">m/s</span>
+                        </label>
+
+                        <input
+                          id="colorScaleMax"
+                          class="numeric-input"
+                          type="number"
+                          min="0.1"
+                          step="any"
+                          value="30"
+                        >
                       </div>
                     </div>
 
@@ -735,7 +766,7 @@
                   min="64"
                   max="600"
                   step="1"
-                  value="250"
+                  value="160"
                 >
               </div>
 
@@ -745,8 +776,46 @@
                 min="64"
                 max="600"
                 step="1"
-                value="250"
+                value="160"
               >
+            </div>
+
+            <div id="terrainInfo" class="terrain-info"></div>
+
+            <div class="control">
+              <div class="label-row">
+                <label
+                  for="importUnits"
+                  title="Length unit of imported PLY, STL and OBJ files."
+                >
+                  IMPORT UNITS
+                </label>
+
+                <select id="importUnits">
+                  <option value="m">METRES</option>
+                  <option value="cm">CENTIMETRES</option>
+                  <option value="mm">MILLIMETRES</option>
+                  <option value="km">KILOMETRES</option>
+                  <option value="fit">NO UNIT · FIT TO 600 m</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="button-row">
+              <button
+                id="cropButton"
+                type="button"
+                title="Limits the simulation to a rectangle of the imported terrain. The full resolution is then used for this area."
+              >
+                CROP TERRAIN
+              </button>
+
+              <button
+                id="clearCropButton"
+                type="button"
+              >
+                FULL TERRAIN
+              </button>
             </div>
 
           </div>
@@ -990,6 +1059,25 @@
 
           </div>
 
+          <div class="sediment">
+            <div class="timeline-heading">
+              <span>SEDIMENT BALANCE</span>
+            </div>
+
+            <dl>
+              <dt>RELEASED</dt>
+              <dd id="sedimentReleased"></dd>
+              <dt>+ ERODED</dt>
+              <dd id="sedimentEroded"></dd>
+              <dt>− DEPOSITED</dt>
+              <dd id="sedimentDeposited"></dd>
+              <dt>− LEFT THE MODEL</dt>
+              <dd id="sedimentOutflow"></dd>
+              <dt>= IN PARTICLES</dt>
+              <dd id="sedimentMoving"></dd>
+            </dl>
+          </div>
+
         </div>
 
 
@@ -1161,9 +1249,11 @@
           </p>
 
           <p>
-            Terrain changes are applied periodically to a regular heightfield.
-            The result is a visual approximation rather than a calibrated,
-            mass-conservative sediment transport model.
+            Eroded material is added to the particle that eroded it. Volume is
+            conserved: released plus eroded material equals the deposit, the
+            material that left the model, and what the particles still carry.
+            Density changes, water, and pore space are not considered, and the
+            rates are not calibrated.
           </p>
         </section>
 
@@ -1216,17 +1306,24 @@
 
             <li>
               <strong>New Terrain:</strong>
-              Generate a new procedural terrain.
+              Generate a new random procedural terrain.
             </li>
 
             <li>
               <strong>Example Terrain:</strong>
-              Load the example Kandersteg terrain.
+              Load the Kandersteg terrain at real size (about 6 × 5 km).
             </li>
 
             <li>
               <strong>Choose 3D Model:</strong>
-              Import a PLY, STL, or OBJ terrain model.
+              Import a PLY, STL, or OBJ terrain model. Files are expected to be
+              Z-up and in metres; other units can be set under Terrain.
+            </li>
+
+            <li>
+              <strong>Crop Terrain:</strong>
+              Click two opposite corners to simulate only this part of an
+              imported terrain. The full resolution is then used for this area.
             </li>
           </ul>
         </section>
@@ -1238,6 +1335,14 @@
           <p>
             The terrain is represented as a regular heightfield. Each horizontal
             position has one terrain height and one interpolated terrain normal.
+          </p>
+
+          <p>
+            Imported terrain keeps its real dimensions. The size of the model and
+            of its cells is shown under Terrain; features smaller than a cell,
+            such as narrow channels, are not represented. Material that crosses
+            the edge leaves the simulation. Exported STL files use the
+            coordinates of the imported file.
           </p>
 
           <p>
@@ -1253,8 +1358,7 @@
           <p>
             This simulator is not an MPM, FLIP, PIC, SPH, or complete DEM solver.
             It does not solve pressure, incompressibility, pore-water pressure,
-            stress tensors, angular particle rotation, or a complete sediment
-            budget.
+            stress tensors, or angular particle rotation.
           </p>
 
           <p>
