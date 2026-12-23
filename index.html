@@ -92,10 +92,31 @@
             <div class="control">
               <div class="label-row">
                 <label
+                  for="materialPreset"
+                  title="Sets friction, flow, erosion and deposition values together and resets the simulation."
+                >
+                  MATERIAL
+                </label>
+
+                <select id="materialPreset">
+                  <option value="dry">DRY LANDSLIDE</option>
+                  <option value="mud" selected>MUDDY DEBRIS FLOW</option>
+                  <option value="liquid">LIQUID FLOW</option>
+                  <option value="custom">CUSTOM</option>
+                </select>
+              </div>
+
+              <div id="materialPresetNote" class="terrain-info"></div>
+            </div>
+
+
+            <div class="control">
+              <div class="label-row">
+                <label
                   for="particleTerrainFriction"
                   title="Resistance between particles and the terrain surface. Higher values slow the flow more strongly."
                 >
-                  PARTICLE–TERRAIN FRICTION
+                  PARTICLE–TERRAIN FRICTION μ
                 </label>
 
                 <input
@@ -105,7 +126,7 @@
                   min="0"
                   max="1"
                   step="0.01"
-                  value="0.15"
+                  value="0.08"
                 >
               </div>
 
@@ -115,8 +136,136 @@
                 min="0"
                 max="1"
                 step="0.01"
-                value="0.15"
+                value="0.08"
                 title="Resistance between particles and the terrain surface."
+              >
+            </div>
+
+
+            <div class="control">
+              <div class="label-row">
+                <label
+                  for="turbulentFriction"
+                  title="Voellmy coefficient. Lower values limit the speed of fast and shallow flows more strongly."
+                >
+                  TURBULENT FRICTION ξ m/s²
+                </label>
+
+                <input
+                  id="turbulentFrictionNumber"
+                  class="numeric-input"
+                  type="number"
+                  min="100"
+                  max="2000"
+                  step="10"
+                  value="500"
+                >
+              </div>
+
+              <input
+                id="turbulentFriction"
+                type="range"
+                min="100"
+                max="2000"
+                step="10"
+                value="500"
+                title="Voellmy coefficient. Lower values limit the speed of fast and shallow flows more strongly."
+              >
+            </div>
+
+
+            <div class="control">
+              <div class="label-row">
+                <label
+                  for="yieldStress"
+                  title="Shear stress the material withstands before it flows. Keeps thin mud in place."
+                >
+                  YIELD STRESS Pa
+                </label>
+
+                <input
+                  id="yieldStressNumber"
+                  class="numeric-input"
+                  type="number"
+                  min="0"
+                  max="3000"
+                  step="10"
+                  value="500"
+                >
+              </div>
+
+              <input
+                id="yieldStress"
+                type="range"
+                min="0"
+                max="3000"
+                step="10"
+                value="500"
+                title="Shear stress the material withstands before it flows. Keeps thin mud in place."
+              >
+            </div>
+
+
+            <div class="control">
+              <div class="label-row">
+                <label
+                  for="bulkDensity"
+                  title="Density of the moving mixture. Used with the yield stress."
+                >
+                  BULK DENSITY kg/m³
+                </label>
+
+                <input
+                  id="bulkDensityNumber"
+                  class="numeric-input"
+                  type="number"
+                  min="1000"
+                  max="2400"
+                  step="10"
+                  value="1900"
+                >
+              </div>
+
+              <input
+                id="bulkDensity"
+                type="range"
+                min="1000"
+                max="2400"
+                step="10"
+                value="1900"
+                title="Density of the moving mixture. Used with the yield stress."
+              >
+            </div>
+
+
+            <div class="control">
+              <div class="label-row">
+                <label
+                  for="sedimentShare"
+                  title="Part of the released volume that stays as a deposit. The rest is water that drains."
+                >
+                  SEDIMENT SHARE %
+                </label>
+
+                <input
+                  id="sedimentShareNumber"
+                  class="numeric-input"
+                  type="number"
+                  min="5"
+                  max="100"
+                  step="1"
+                  value="100"
+                >
+              </div>
+
+              <input
+                id="sedimentShare"
+                type="range"
+                min="5"
+                max="100"
+                step="1"
+                value="100"
+                title="Part of the released volume that stays as a deposit. The rest is water that drains."
               >
             </div>
 
@@ -683,6 +832,38 @@
             <div class="control">
               <div class="label-row">
                 <label
+                  for="maxErosionDepth"
+                  title="Erosion stops at this depth below the original terrain."
+                >
+                  MAXIMUM EROSION DEPTH m
+                </label>
+
+                <input
+                  id="maxErosionDepthNumber"
+                  class="numeric-input"
+                  type="number"
+                  min="0"
+                  max="10"
+                  step="0.1"
+                  value="1"
+                >
+              </div>
+
+              <input
+                id="maxErosionDepth"
+                type="range"
+                min="0"
+                max="10"
+                step="0.1"
+                value="1"
+                title="Erosion stops at this depth below the original terrain."
+              >
+            </div>
+
+
+            <div class="control">
+              <div class="label-row">
+                <label
                   for="erosionStartSpeed"
                   title="Minimum tangential particle speed required before erosion begins."
                 >
@@ -1071,6 +1252,8 @@
               <dd id="sedimentEroded"></dd>
               <dt>− DEPOSITED</dt>
               <dd id="sedimentDeposited"></dd>
+              <dt>− WATER DRAINED</dt>
+              <dd id="sedimentDrained"></dd>
               <dt>− LEFT THE MODEL</dt>
               <dd id="sedimentOutflow"></dd>
               <dt>= IN PARTICLES</dt>
@@ -1231,10 +1414,51 @@
           </ul>
 
           <p>
-            Numerical stabilisation values such as terrain drag, collision
-            damping, static support, cohesion distance, and cohesion range are
+            Resistance at the ground follows the Voellmy model with a yield
+            stress: Coulomb friction μ, turbulent friction ξ, and yield stress
+            divided by density and flow depth. Flow depth is calculated from the
+            particles, and its gradient acts as pressure that spreads the flow.
+          </p>
+
+          <p>
+            Numerical stabilisation values such as collision damping, static
+            support, cohesion distance, and cohesion range are
             kept internal to the model. They are not presented as independent
             physical material parameters.
+          </p>
+        </section>
+
+
+        <section>
+          <h3>Material presets</h3>
+
+          <ul>
+            <li>
+              <strong>Dry landslide:</strong>
+              μ 0.58 (friction angle 30°), ξ 1000 m/s², no yield stress. Dry,
+              fragmented rock and soil.
+            </li>
+
+            <li>
+              <strong>Muddy debris flow:</strong>
+              μ 0.08, ξ 500 m/s², yield stress 500 Pa, 1900 kg/m³.
+            </li>
+
+            <li>
+              <strong>Liquid flow:</strong>
+              μ 0.04, ξ 500 m/s², no yield stress, 1400 kg/m³. A flood with
+              about 25 % solids; 40 % of the volume stays as a deposit including
+              pores, the water drains.
+            </li>
+          </ul>
+
+          <p>
+            μ and ξ of the muddy and liquid presets are values reported for
+            viscous debris flows and hyperconcentrated flows in
+            <a href="https://doi.org/10.3389/feart.2020.605061">Mikoš &amp; Bezak
+            (2021)</a>. Yield stress, density, erosion, and deposition values are
+            plausible assumptions. Real events vary widely; a specific site needs
+            calibration against observed events.
           </p>
         </section>
 
@@ -1251,9 +1475,8 @@
           <p>
             Eroded material is added to the particle that eroded it. Volume is
             conserved: released plus eroded material equals the deposit, the
-            material that left the model, and what the particles still carry.
-            Density changes, water, and pore space are not considered, and the
-            rates are not calibrated.
+            drained water, the material that left the model, and what the
+            particles still carry. The rates are not calibrated.
           </p>
         </section>
 
@@ -1357,7 +1580,8 @@
 
           <p>
             This simulator is not an MPM, FLIP, PIC, SPH, or complete DEM solver.
-            It does not solve pressure, incompressibility, pore-water pressure,
+            Pressure is approximated from flow depth. The model does not solve
+            incompressibility, pore-water pressure,
             stress tensors, or angular particle rotation.
           </p>
 

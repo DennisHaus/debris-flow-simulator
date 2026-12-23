@@ -246,6 +246,21 @@ const ui = {
   timelineTime:
     $("timelineTime"),
 
+  materialPreset: $("materialPreset"),
+  materialPresetNote: $("materialPresetNote"),
+  sedimentDrained: $("sedimentDrained"),
+
+  turbulentFriction: $("turbulentFriction"),
+  turbulentFrictionNumber: $("turbulentFrictionNumber"),
+  yieldStress: $("yieldStress"),
+  yieldStressNumber: $("yieldStressNumber"),
+  bulkDensity: $("bulkDensity"),
+  bulkDensityNumber: $("bulkDensityNumber"),
+  sedimentShare: $("sedimentShare"),
+  sedimentShareNumber: $("sedimentShareNumber"),
+  maxErosionDepth: $("maxErosionDepth"),
+  maxErosionDepthNumber: $("maxErosionDepthNumber"),
+
   importUnits: $("importUnits"),
   cropButton: $("cropButton"),
   clearCropButton: $("clearCropButton"),
@@ -272,9 +287,16 @@ const ui = {
 /* -------------------------------------------------------------------------- */
 
 const params = {
-  particleTerrainFriction: 0.15,
-  particleParticleFriction: 0.75,
-  particleCohesion: 0.01,
+  // Overwritten by the default material preset.
+  materialPreset: "mud",
+  particleTerrainFriction: 0.08,
+  particleParticleFriction: 0.3,
+  particleCohesion: 0.05,
+  turbulentFriction: 500,
+  yieldStress: 500,
+  bulkDensity: 1900,
+  sedimentShare: 100,
+  maxErosionDepth: 1,
 
   startVelocity: 0,
   simulationSpeed: 1,
@@ -329,7 +351,8 @@ const MAX_SUBSTEPS = 8;
 const PARTICLE_CLEARANCE = 0.04;
 const CONTACT_TOLERANCE = 0.08;
 
-const INTERNAL_TERRAIN_DRAG_LENGTH = 120;
+// Thinnest flow used in the depth-dependent resistance terms, in m.
+const MIN_FLOW_DEPTH = 0.1;
 const INTERNAL_STATIC_FRICTION_MULTIPLIER = 1.15;
 const INTERNAL_CONTACT_DAMPING = 0.15;
 
@@ -380,6 +403,88 @@ const EXAMPLE_TERRAIN_URL =
 /* -------------------------------------------------------------------------- */
 /* Colours                                                                    */
 /* -------------------------------------------------------------------------- */
+
+/*
+  Material presets.
+
+  particleTerrainFriction  Coulomb friction μ (tangent of the friction angle)
+  turbulentFriction        Voellmy ξ in m/s²
+  yieldStress              Pa, keeps thin or slow mud in place
+  bulkDensity              kg/m³
+  sedimentShare            % of the released volume that stays as a deposit;
+                           the rest is water that drains
+
+  μ and ξ of the muddy and liquid presets follow the values for viscous
+  debris flow (0.08, 500) and hyperconcentrated flow (0.04, 500) reported in
+  the review by Mikoš & Bezak (2021), doi 10.3389/feart.2020.605061. The dry
+  preset uses the friction angle of dry fragmented rock, about 30°. The other
+  values are plausible assumptions, not calibrated ones.
+*/
+const MATERIAL_PRESETS = {
+  dry: {
+    note:
+      "Dry, fragmented rock and soil. Moves on steep slopes only and stops " +
+      "as a short, thick deposit.",
+    values: {
+      particleTerrainFriction: 0.58,
+      particleParticleFriction: 0.6,
+      particleCohesion: 0,
+      turbulentFriction: 1000,
+      yieldStress: 0,
+      bulkDensity: 1800,
+      sedimentShare: 100,
+      erosionRate: 0.3,
+      erosionStartSpeed: 2,
+      maxErosionDepth: 0.3,
+      depositionRate: 4,
+      depositionSpeed: 0.28
+    }
+  },
+
+  mud: {
+    note:
+      "Water-saturated debris in a muddy matrix. Travels far, erodes its " +
+      "path and stops as a lobe on gentle slopes.",
+    values: {
+      particleTerrainFriction: 0.08,
+      particleParticleFriction: 0.3,
+      particleCohesion: 0.05,
+      turbulentFriction: 500,
+      yieldStress: 500,
+      bulkDensity: 1900,
+      sedimentShare: 100,
+      erosionRate: 0.6,
+      erosionStartSpeed: 1,
+      maxErosionDepth: 1,
+      depositionRate: 4,
+      depositionSpeed: 0.28
+    }
+  },
+
+  liquid: {
+    note:
+      "Sediment-laden flood with about 25 % solids. Follows the channel, " +
+      "spreads thinly and leaves little sediment; the water drains.",
+    values: {
+      particleTerrainFriction: 0.04,
+      particleParticleFriction: 0.05,
+      particleCohesion: 0,
+      turbulentFriction: 500,
+      yieldStress: 0,
+      bulkDensity: 1400,
+      sedimentShare: 40,
+      erosionRate: 0.4,
+      erosionStartSpeed: 1,
+      maxErosionDepth: 0.5,
+      depositionRate: 4,
+      depositionSpeed: 0.28
+    }
+  }
+};
+
+const CUSTOM_MATERIAL_NOTE =
+  "Your own values. Choose a preset to return to a defined material.";
+
 
 const COLOR_STOPS = [
   "#4b5aa8",
@@ -572,6 +677,7 @@ const sediment = {
   released: 0,
   eroded: 0,
   deposited: 0,
+  drained: 0,
   outflow: 0
 };
 
@@ -707,6 +813,11 @@ function bindRangeAndNumber(
       params[parameter]
     );
 
+    if (parameter in MATERIAL_PRESETS.mud.values) {
+      params.materialPreset = "custom";
+      updateMaterialPresetNote();
+    }
+
     onInput(
       params[parameter]
     );
@@ -771,8 +882,34 @@ function updateOriginalTerrainVisibility() {
 }
 
 
+function updateMaterialPresetNote() {
+  const preset = MATERIAL_PRESETS[params.materialPreset];
+
+  ui.materialPreset.value = params.materialPreset;
+  ui.materialPresetNote.textContent =
+    preset ? preset.note : CUSTOM_MATERIAL_NOTE;
+}
+
+
+function applyMaterialPreset(name) {
+  if (!MATERIAL_PRESETS[name]) {
+    return;
+  }
+
+  params.materialPreset = name;
+  Object.assign(params, MATERIAL_PRESETS[name].values);
+}
+
+
 function syncInterface() {
+  updateMaterialPresetNote();
+
   const pairs = [
+    [ui.turbulentFriction, ui.turbulentFrictionNumber, "turbulentFriction"],
+    [ui.yieldStress, ui.yieldStressNumber, "yieldStress"],
+    [ui.bulkDensity, ui.bulkDensityNumber, "bulkDensity"],
+    [ui.sedimentShare, ui.sedimentShareNumber, "sedimentShare"],
+    [ui.maxErosionDepth, ui.maxErosionDepthNumber, "maxErosionDepth"],
     [
       ui.particleTerrainFriction,
       ui.particleTerrainFrictionNumber,
@@ -2962,6 +3099,12 @@ function generateParticles() {
   const volumes =
     new Float32Array(count).fill(parcelVolume);
 
+  // Part of that volume that can stay on the terrain; the rest is water.
+  const solids =
+    new Float32Array(count).fill(
+      parcelVolume * params.sedimentShare / 100
+    );
+
   const states =
     new Float32Array(count);
 
@@ -3049,6 +3192,7 @@ function generateParticles() {
     distances,
     settled,
     volumes,
+    solids,
     states,
     radius,
     parcelVolume,
@@ -3058,6 +3202,7 @@ function generateParticles() {
   sediment.released = params.sourceVolume;
   sediment.eroded = 0;
   sediment.deposited = 0;
+  sediment.drained = 0;
   sediment.outflow = 0;
 
   updateParticleCountReadout();
@@ -3080,6 +3225,7 @@ function updateSedimentReadout() {
   ui.sedimentReleased.textContent = cubicMetres(sediment.released);
   ui.sedimentEroded.textContent = cubicMetres(sediment.eroded);
   ui.sedimentDeposited.textContent = cubicMetres(sediment.deposited);
+  ui.sedimentDrained.textContent = cubicMetres(sediment.drained);
   ui.sedimentOutflow.textContent = cubicMetres(sediment.outflow);
   ui.sedimentMoving.textContent = cubicMetres(moving);
 }
@@ -3510,6 +3656,103 @@ function applyCohesion(dt) {
 }
 
 
+/*
+  Flow depth: particle volumes are spread over a plan grid (cloud in cell).
+  Depth controls turbulent friction and yield stress, its gradient is the
+  hydrostatic pressure that spreads the flow.
+*/
+const flow = {
+  depth: new Float32Array(0),
+  touched: [],
+  columns: 0,
+  rows: 0,
+  cell: 1,
+  value: 0,
+  slopeX: 0,
+  slopeZ: 0
+};
+
+
+function updateFlowDepth() {
+  const { sizeX, sizeZ } = terrainState;
+
+  for (const node of flow.touched) {
+    flow.depth[node] = 0;
+  }
+
+  flow.touched.length = 0;
+
+  flow.cell = Math.max(
+    particles.radius * 4,
+    Math.max(sizeX, sizeZ) / 1500
+  );
+
+  flow.columns = Math.ceil(sizeX / flow.cell) + 3;
+  flow.rows = Math.ceil(sizeZ / flow.cell) + 3;
+
+  if (flow.depth.length < flow.columns * flow.rows) {
+    flow.depth = new Float32Array(flow.columns * flow.rows);
+  }
+
+  const area = flow.cell * flow.cell;
+
+  for (let i = 0; i < particles.count; i++) {
+    if (particles.states[i] !== PARTICLE_ACTIVE) {
+      continue;
+    }
+
+    const gx = (particles.positions[i * 3] + sizeX * 0.5) / flow.cell + 1;
+    const gz = (particles.positions[i * 3 + 2] + sizeZ * 0.5) / flow.cell + 1;
+    const x0 = Math.floor(gx);
+    const z0 = Math.floor(gz);
+    const tx = gx - x0;
+    const tz = gz - z0;
+    const node = z0 * flow.columns + x0;
+    const depth = particles.volumes[i] / area;
+
+    flow.depth[node] += depth * (1 - tx) * (1 - tz);
+    flow.depth[node + 1] += depth * tx * (1 - tz);
+    flow.depth[node + flow.columns] += depth * (1 - tx) * tz;
+    flow.depth[node + flow.columns + 1] += depth * tx * tz;
+
+    flow.touched.push(
+      node,
+      node + 1,
+      node + flow.columns,
+      node + flow.columns + 1
+    );
+  }
+}
+
+
+// Writes depth and depth gradient at a position into flow.
+function sampleFlowDepth(x, z) {
+  const { depth, columns, cell } = flow;
+  const gx = (x + terrainState.sizeX * 0.5) / cell + 1;
+  const gz = (z + terrainState.sizeZ * 0.5) / cell + 1;
+  const x0 = Math.floor(gx);
+  const z0 = Math.floor(gz);
+  const tx = gx - x0;
+  const tz = gz - z0;
+  const node = z0 * columns + x0;
+
+  const a = depth[node];
+  const b = depth[node + 1];
+  const c = depth[node + columns];
+  const d = depth[node + columns + 1];
+
+  flow.value =
+    (a * (1 - tx) + b * tx) * (1 - tz) + (c * (1 - tx) + d * tx) * tz;
+  flow.slopeX = ((b - a) * (1 - tz) + (d - c) * tz) / cell;
+  flow.slopeZ = ((c - a) * (1 - tx) + (d - b) * tx) / cell;
+}
+
+
+/*
+  Voellmy friction with yield stress, per unit mass:
+
+    μ g cos(θ) + g v² / (ξ h) + τ / (ρ h)
+*/
 function integrateParticles(dt) {
   for (
     let i = 0;
@@ -3582,6 +3825,48 @@ function integrateParticles(dt) {
         normalGravity * nz;
     }
 
+    /*
+      Particles riding on others are part of the same flow. The whole column
+      shares the resistance at the ground; only material that has left the
+      ground, for example over a cliff, falls freely.
+    */
+    sampleFlowDepth(x, z);
+
+    const depth = Math.max(flow.value, MIN_FLOW_DEPTH);
+
+    const inFlow =
+      contact ||
+      y - particleSurface(x, z) <
+        Math.max(2 * depth, 2 * particles.radius);
+
+    let constantResistance = 0;
+
+    if (inFlow && !contact) {
+      const normal = terrainNormalAt(x, z);
+
+      nx = normal.x;
+      ny = normal.y;
+      nz = normal.z;
+    }
+
+    if (inFlow) {
+
+      // Pressure acts along the surface.
+      const px = -GRAVITY * flow.slopeX;
+      const pz = -GRAVITY * flow.slopeZ;
+      const pn = px * nx + pz * nz;
+
+      gx += px - pn * nx;
+      gy -= pn * ny;
+      gz += pz - pn * nz;
+
+      constantResistance =
+        params.particleTerrainFriction *
+          GRAVITY *
+          Math.max(ny, 0.1) +
+        params.yieldStress / (params.bulkDensity * depth);
+    }
+
     // Tangential speed before gravity decides whether static friction holds.
     let resting = false;
 
@@ -3596,17 +3881,15 @@ function integrateParticles(dt) {
       resting =
         speedBefore < SETTLE_SPEED &&
         Math.hypot(gx, gy, gz) <=
-          params.particleTerrainFriction *
-          INTERNAL_STATIC_FRICTION_MULTIPLIER *
-          GRAVITY *
-          Math.max(ny, 0.1);
+          constantResistance *
+          INTERNAL_STATIC_FRICTION_MULTIPLIER;
     }
 
     vx += gx * dt;
     vy += gy * dt;
     vz += gz * dt;
 
-    if (contact) {
+    if (inFlow) {
       const normalVelocity =
         vx * nx +
         vy * ny +
@@ -3635,22 +3918,16 @@ function integrateParticles(dt) {
         tangentSpeed > 0.000001
       ) {
         const drag =
+          GRAVITY *
           tangentSpeed *
           tangentSpeed /
-          INTERNAL_TERRAIN_DRAG_LENGTH;
-
-        // Turbulent drag plus Coulomb friction, applied before the
-        // particle moves and for every particle in the contact band.
-        const friction =
-          params.particleTerrainFriction *
-          GRAVITY *
-          Math.max(ny, 0.1);
+          (params.turbulentFriction * depth);
 
         const factor = resting
           ? 0
           : Math.max(
               0,
-              1 - ((drag + friction) * dt) / tangentSpeed
+              1 - ((drag + constantResistance) * dt) / tangentSpeed
             );
 
         tx *= factor;
@@ -4018,13 +4295,22 @@ function addTerrainChange(
 function depositFromParticle(i, volume) {
   const p = i * 3;
 
+  if (volume <= 0) {
+    return;
+  }
+
+  const solid =
+    volume * particles.solids[i] / particles.volumes[i];
+
   addTerrainChange(
     particles.positions[p],
     particles.positions[p + 2],
-    volume
+    solid
   );
 
-  sediment.deposited += volume;
+  sediment.deposited += solid;
+  sediment.drained += volume - solid;
+  particles.solids[i] -= solid;
   particles.volumes[i] -= volume;
 }
 
@@ -4035,6 +4321,7 @@ function markParticleDeposited(i) {
   depositFromParticle(i, particles.volumes[i]);
 
   particles.volumes[i] = 0;
+  particles.solids[i] = 0;
   particles.states[i] = PARTICLE_DEPOSITED;
   particles.velocities[p] = 0;
   particles.velocities[p + 1] = 0;
@@ -4087,6 +4374,17 @@ function applyPendingTerrainChange(limit = MAX_TERRAIN_CHANGE_PER_UPDATE) {
 }
 
 
+// Depth already eroded at the nearest node, including pending change.
+function erosionDepthAt(x, z) {
+  const { heights, originalHeights, pending, resolution } = terrainState;
+  const { x0, z0, x1, z1, tx, tz } = terrainGridCoordinates(x, z);
+  const node =
+    (tz < 0.5 ? z0 : z1) * resolution + (tx < 0.5 ? x0 : x1);
+
+  return originalHeights[node] - heights[node] - pending[node];
+}
+
+
 function terrainEvolution(dt) {
   if (!params.terrainEvolutionEnabled || !terrainState) {
     return;
@@ -4125,7 +4423,8 @@ function terrainEvolution(dt) {
 
     if (
       speed > params.erosionStartSpeed &&
-      slope > MIN_EROSION_SLOPE
+      slope > MIN_EROSION_SLOPE &&
+      erosionDepthAt(x, z) < params.maxErosionDepth
     ) {
       const speedFactor = clamp(
         (speed - params.erosionStartSpeed) / EROSION_SPEED_SCALE,
@@ -4150,6 +4449,7 @@ function terrainEvolution(dt) {
       // Eroded material joins the flow.
       addTerrainChange(x, z, -volume);
       volumes[i] += volume;
+      particles.solids[i] += volume;
       sediment.eroded += volume;
     } else if (
       particles.distances[i] > 0.5 &&
@@ -4205,6 +4505,7 @@ function removeOutflow() {
       sediment.outflow += particles.volumes[i];
 
       particles.volumes[i] = 0;
+      particles.solids[i] = 0;
       particles.states[i] = PARTICLE_OUTFLOW;
       particles.velocities[p] = 0;
       particles.velocities[p + 1] = 0;
@@ -4245,6 +4546,7 @@ function updatePhysics(dt) {
     particles;
 
   applyCohesion(dt);
+  updateFlowDepth();
   integrateParticles(dt);
   resolveParticleContacts();
   resolveTerrainContacts();
@@ -4410,6 +4712,7 @@ function captureSimulationFrame(
     distances: particles.distances.slice(),
     settled: particles.settled.slice(),
     volumes: particles.volumes.slice(),
+    solids: particles.solids.slice(),
     states: Uint8Array.from(particles.states),
 
     changedNodes,
@@ -4450,6 +4753,7 @@ function applyCachedFrame(index) {
     "distances",
     "settled",
     "volumes",
+    "solids",
     "states"
   ]) {
     particles[key].set(frame[key]);
@@ -5728,6 +6032,56 @@ bindRangeAndNumber(
 );
 
 bindRangeAndNumber(
+  ui.turbulentFriction,
+  ui.turbulentFrictionNumber,
+  "turbulentFriction"
+);
+
+bindRangeAndNumber(
+  ui.yieldStress,
+  ui.yieldStressNumber,
+  "yieldStress"
+);
+
+bindRangeAndNumber(
+  ui.bulkDensity,
+  ui.bulkDensityNumber,
+  "bulkDensity"
+);
+
+bindRangeAndNumber(
+  ui.sedimentShare,
+  ui.sedimentShareNumber,
+  "sedimentShare",
+  () => {},
+  resetSimulation
+);
+
+bindRangeAndNumber(
+  ui.maxErosionDepth,
+  ui.maxErosionDepthNumber,
+  "maxErosionDepth"
+);
+
+ui.materialPreset.addEventListener(
+  "change",
+  () => {
+    if (ui.materialPreset.value === "custom") {
+      params.materialPreset = "custom";
+      updateMaterialPresetNote();
+      return;
+    }
+
+    applyMaterialPreset(ui.materialPreset.value);
+    syncInterface();
+    resetSimulation();
+    setStatus(
+      ui.materialPreset.selectedOptions[0].textContent.trim()
+    );
+  }
+);
+
+bindRangeAndNumber(
   ui.particleParticleFriction,
   ui.particleParticleFrictionNumber,
   "particleParticleFriction"
@@ -6328,6 +6682,7 @@ function animate() {
 /* Initialisation                                                             */
 /* -------------------------------------------------------------------------- */
 
+applyMaterialPreset(params.materialPreset);
 syncInterface();
 resize();
 createProceduralTerrain();

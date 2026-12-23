@@ -12,6 +12,19 @@ their real dimensions. A source material location and volume can be defined, and
 material properties like friction and cohesion edited. Eroded, deposited and
 outflowing volumes are tracked during the simulation.
 
+## Material presets
+
+| Preset | μ | ξ (m/s²) | Yield stress | Density | Stays as deposit |
+| --- | --- | --- | --- | --- | --- |
+| Dry landslide | 0.58 | 1000 | 0 Pa | 1800 kg/m³ | 100 % |
+| Muddy debris flow | 0.08 | 500 | 500 Pa | 1900 kg/m³ | 100 % |
+| Liquid flow | 0.04 | 500 | 0 Pa | 1400 kg/m³ | 40 % |
+
+μ and ξ of the muddy and liquid presets follow the values for viscous debris
+flow and hyperconcentrated flow in Mikoš & Bezak (2021),
+https://doi.org/10.3389/feart.2020.605061. The other values are plausible
+assumptions and are not calibrated.
+
 ## Example terrain
 
 `example/kandersteg.stl` is the original terrain model of Kandersteg.
